@@ -192,6 +192,7 @@ class InterpretationOverview(
         except Exception:
             pass
         context["voxbento_globally_configured"] = bool(client_id and voxbento_base)
+        context["services_only"] = request.GET.get("panel") == "services"
 
         return render(request, self.template_name, context)
 
@@ -375,7 +376,7 @@ class InterpretationRoomSettings(
     def get_success_url(self, room_id=None):
         url = _dashboard_url(self.request.event)
         if room_id:
-            return f"{url}?room={room_id}#room-{room_id}"
+            return f"{url}?room={room_id}"
         return url
 
     def get(self, request, *args, **kwargs):

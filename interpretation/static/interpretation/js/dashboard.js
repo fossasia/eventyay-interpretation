@@ -107,4 +107,43 @@ document.addEventListener('DOMContentLoaded', function () {
             }, 100);
         }
     }
+
+    const roomsList = document.getElementById('interpretation-rooms-list');
+    const roomsSearch = document.getElementById('interpretation-rooms-search');
+    const roomsStatusFilter = document.getElementById('interpretation-rooms-status-filter');
+    if (roomsList && (roomsSearch || roomsStatusFilter)) {
+        const applyRoomsFilter = function () {
+            const query = (roomsSearch && roomsSearch.value ? roomsSearch.value : '').trim().toLowerCase();
+            const status = roomsStatusFilter && roomsStatusFilter.value ? roomsStatusFilter.value : 'all';
+            const blocks = roomsList.querySelectorAll('.interpretation-room-block');
+            blocks.forEach(function (block) {
+                const name = (block.getAttribute('data-room-name') || '').toLowerCase();
+                const roomStatus = block.getAttribute('data-room-status') || '';
+                const matchesQuery = !query || name.indexOf(query) !== -1;
+                const matchesStatus = status === 'all' || roomStatus === status;
+                block.classList.toggle('is-hidden', !(matchesQuery && matchesStatus));
+            });
+        };
+        if (roomsSearch) {
+            roomsSearch.addEventListener('input', applyRoomsFilter);
+        }
+        if (roomsStatusFilter) {
+            roomsStatusFilter.addEventListener('change', applyRoomsFilter);
+        }
+    }
+
+    const servicesSearch = document.getElementById('interpretation-services-search');
+    if (servicesSearch) {
+        const applyServicesFilter = function () {
+            const query = (servicesSearch.value || '').trim().toLowerCase();
+            const cards = document.querySelectorAll('.interpretation-service-card');
+            cards.forEach(function (card) {
+                const name = (card.getAttribute('data-service-name') || '').toLowerCase();
+                const id = (card.getAttribute('data-service-id') || '').toLowerCase();
+                const matches = !query || name.indexOf(query) !== -1 || id.indexOf(query) !== -1;
+                card.classList.toggle('is-hidden', !matches);
+            });
+        };
+        servicesSearch.addEventListener('input', applyServicesFilter);
+    }
 });
