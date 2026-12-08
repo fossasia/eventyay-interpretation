@@ -268,9 +268,7 @@ class InterpretationOverview(
                 messages.warning(request, _("No interpretation booths were synced."))
 
             return redirect(_dashboard_url(request.event, request))
-        return _process_event_settings_post(
-            request, request.event, redirect_url=_dashboard_url(request.event, request)
-        )
+        return _process_event_settings_post(request, request.event, redirect_url=_dashboard_url(request.event, request))
 
 
 class InterpretationInterpreters(
