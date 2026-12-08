@@ -52,11 +52,14 @@ def _notify_stop_result(request, room, result) -> None:
         messages.warning(request, result.warning)
 
 
-def _dashboard_url(event):
-    return reverse(
+def _dashboard_url(event, request=None):
+    url = reverse(
         "plugins:interpretation:dashboard",
         kwargs={"organizer": event.organizer.slug, "event": event.slug},
     )
+    if request is not None and request.GET.get("panel") == "services":
+        return f"{url}?panel=services"
+    return url
 
 
 def _rooms_url(event):
@@ -255,7 +258,7 @@ class InterpretationOverview(
                     synced += backend.sync_booths(request.event, interp)
                 except VoxbentoTemporarilyUnavailable:
                     messages.error(request, _("VoxBento is temporarily unavailable."))
-                    return redirect(_dashboard_url(request.event))
+                    return redirect(_dashboard_url(request.event, request))
                 except Exception as e:
                     messages.error(request, _("Sync failed for room {r}: {e}").format(r=interp.room.name, e=str(e)))
 
@@ -264,8 +267,10 @@ class InterpretationOverview(
             else:
                 messages.warning(request, _("No interpretation booths were synced."))
 
-            return redirect(_dashboard_url(request.event))
-        return _process_event_settings_post(request, request.event, redirect_url=_dashboard_url(request.event))
+            return redirect(_dashboard_url(request.event, request))
+        return _process_event_settings_post(
+            request, request.event, redirect_url=_dashboard_url(request.event, request)
+        )
 
 
 class InterpretationInterpreters(
@@ -287,7 +292,7 @@ class InterpretationInterpreters(
         event = request.event
         backend_id = request.POST.get(INTERPRETER_ID_KEY)
         action = request.POST.get(INTERPRETER_ACTION_KEY)
-        redirect_url = _dashboard_url(event)
+        redirect_url = _dashboard_url(event, request)
         backend = get_backend(backend_id or "")
 
         if not backend.uses_event_credentials:
