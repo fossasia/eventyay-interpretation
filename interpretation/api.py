@@ -93,7 +93,7 @@ logger = logging.getLogger(__name__)
 
 
 class EventInterpretationViewSet(PretalxViewSetMixin, viewsets.ViewSet):
-    """Event-wide interpretation room list for the Video organiser."""
+    """Interpretation status for the Video organiser, keyed by core room id."""
 
     queryset = RoomInterpretation.objects.none()
     permission_classes = [EventPermission]

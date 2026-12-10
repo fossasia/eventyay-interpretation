@@ -356,26 +356,6 @@ def start_room_session(room, event, *, stream_url_override: str = "") -> Session
     return SessionResult(ok=True, interpretation=interpretation)
 
 
-def _stream_source_label(stream: dict) -> str:
-    source = str(stream.get("youtube_id") or "")
-    lowered = source.lower()
-    if source and ("localhost" in lowered or "whep" in lowered):
-        return str(gettext("VoxBento WHEP"))
-    if source:
-        return str(gettext("External"))
-    return str(gettext("No stream"))
-
-
-def _voxbento_room_url(event, room, interpretation, base_url: str) -> str:
-    if not base_url or not interpretation or interpretation.interpreter != RoomInterpretation.INTERPRETER_VOXBENTO:
-        return ""
-    base = base_url.rstrip("/")
-    if interpretation.backend_session_id:
-        room_ref = interpretation.backend_session_id
-        return f"{base}/workspace/events/by-slug/{event.slug}/rooms/{room_ref}/?by=id"
-    return f"{base}/workspace/events/by-slug/{event.slug}/rooms/by-eventyay/{room.pk}/"
-
-
 def _room_status_payload(data: dict) -> dict:
     if not data["room_enabled"] or data["interpreter"] == RoomInterpretation.INTERPRETER_NONE:
         return {
@@ -400,54 +380,42 @@ def _room_status_payload(data: dict) -> dict:
     }
 
 
-def serialize_event_interpretation_rooms(event) -> list[dict]:
-    """Rows for the Video organiser rooms list. Display rules stay in the plugin."""
-    from .backends.voxbento_credentials import VoxbentoError, get_voxbento_base_url
+def serialize_event_interpretation_rooms(event) -> dict[str, dict]:
+    """Interpretation status for event rooms, keyed by room id.
 
+    The Video organiser owns the room list. This payload only overlays status,
+    languages, and generic service links.
+    """
     existing = {item.room_id: item for item in RoomInterpretation.objects.filter(room__event=event)}
-    try:
-        base_url = get_voxbento_base_url(event)
-    except VoxbentoError:
-        base_url = ""
-
-    rows = []
+    base_urls: dict[str, str] = {}
+    rows: dict[str, dict] = {}
     for room in event.rooms.filter(deleted=False).order_by("name"):
         interpretation = existing.get(room.pk)
         data = serialize_room_interpretation(room, event, interpretation)
         configured = bool(data["room_enabled"] and data["interpreter"] != RoomInterpretation.INTERPRETER_NONE)
-        logo = ""
-        if configured and data["interpreter"] in (
-            RoomInterpretation.INTERPRETER_VOXBENTO,
-            RoomInterpretation.INTERPRETER_MANUAL,
-        ):
-            logo = data["interpreter"]
+        backend = get_backend(data["interpreter"] if configured else RoomInterpretation.INTERPRETER_NONE)
+        if configured and backend.id not in base_urls:
+            base_urls[backend.id] = backend.connection_base_url(event)
+        external_url, external_label = ("", "")
+        if configured:
+            external_url, external_label = backend.external_link(
+                event,
+                room,
+                interpretation,
+                base_url=base_urls.get(backend.id, ""),
+            )
         status = _room_status_payload(data)
-        streams = [
-            {
-                "language": stream.get("language") or "",
-                "source_label": _stream_source_label(stream),
-            }
-            for stream in data["language_streams"]
-            if isinstance(stream, dict)
-        ]
-        rows.append(
-            {
-                "id": room.pk,
-                "name": str(room.name),
-                "interpreter": data["interpreter"],
-                "interpreter_label": data["interpreter_label"],
-                "logo": logo,
-                "service_label": data["interpreter_label"] if configured else str(gettext("Not configured")),
-                "service_muted": not configured,
-                "languages": data["target_languages_display"],
-                "voxbento_room_url": _voxbento_room_url(event, room, interpretation, base_url),
-                "can_sync": configured and data["interpreter"] == RoomInterpretation.INTERPRETER_VOXBENTO,
-                "can_stop": data["status"] == RoomInterpretation.STATUS_RUNNING,
-                "can_clear": configured,
-                "language_streams": streams,
-                **status,
-            }
-        )
+        rows[str(room.pk)] = {
+            "service_label": data["interpreter_label"] if configured else str(gettext("Not configured")),
+            "service_muted": not configured,
+            "languages": data["target_languages_display"],
+            "logo_url": backend.logo_url() if configured else "",
+            "badge": backend.badge() if configured else "",
+            "external_url": external_url,
+            "external_label": external_label,
+            "can_sync": configured and backend.can_sync_room(),
+            **status,
+        }
     return rows
 
 
