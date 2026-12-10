@@ -413,7 +413,7 @@ def serialize_event_interpretation_rooms(event) -> dict[str, dict]:
             "badge": backend.badge() if configured else "",
             "external_url": external_url,
             "external_label": external_label,
-            "can_sync": configured and backend.can_sync_room(),
+            "can_sync": configured and backend.can_sync_room(event),
             **status,
         }
     return rows

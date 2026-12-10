@@ -60,7 +60,7 @@ class InterpreterBackend:
     def badge(self) -> str:
         return ""
 
-    def can_sync_room(self) -> bool:
+    def can_sync_room(self, event: Event | None = None) -> bool:
         return False
 
     def connection_base_url(self, event: Event) -> str:

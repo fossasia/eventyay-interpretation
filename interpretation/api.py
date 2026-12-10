@@ -12,6 +12,7 @@ from rest_framework.response import Response
 from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
 
 from .backends.registry import get_backend
+from .backends.voxbento_credentials import VoxbentoError
 from .models import RoomInterpretation
 from .room_control import (
     clear_room_interpretation_setup,
@@ -183,6 +184,8 @@ class RoomInterpretationViewSet(PretalxViewSetMixin, viewsets.ViewSet):
                 )
         except VoxbentoTemporarilyUnavailable:
             return Response({"detail": "VoxBento is temporarily unavailable."}, status=503)
+        except VoxbentoError as error:
+            return Response({"detail": str(error)}, status=400)
         except Exception as e:
             return Response({"detail": str(e)}, status=500)
         return Response({"status": "synced", "synced_count": synced_count})

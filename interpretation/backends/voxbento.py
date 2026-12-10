@@ -30,7 +30,12 @@ class VoxbentoBackend(InterpreterBackend):
     def badge(self) -> str:
         return self.id
 
-    def can_sync_room(self) -> bool:
+    def can_sync_room(self, event=None) -> bool:
+        if event is None:
+            return True
+        grant = getattr(event, "voxbento_oauth_grant", None)
+        if not grant or grant.event_provisioning_failed or grant.is_disconnected or grant.needs_reauth:
+            return False
         return True
 
     def connection_base_url(self, event) -> str:
@@ -68,6 +73,8 @@ class VoxbentoBackend(InterpreterBackend):
 
         from .voxbento_oauth import VoxbentoTemporarilyUnavailable
 
+        if not self.can_sync_room(event):
+            raise VoxbentoError("VoxBento is not connected for this event.")
         try:
             needs_retry = _do_sync_single_room_to_voxbento(
                 interpretation.room_id, event.id, "upsert", room_instance=interpretation.room

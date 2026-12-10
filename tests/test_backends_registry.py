@@ -38,6 +38,11 @@ def test_organiser_metadata_comes_from_the_backend():
     assert voxbento.logo_url().endswith("interpretation/img/voxbento-room.svg")
     assert voxbento.badge() == RoomInterpretation.INTERPRETER_VOXBENTO
     assert voxbento.can_sync_room() is True
+
+    class Disconnected:
+        voxbento_oauth_grant = None
+
+    assert voxbento.can_sync_room(Disconnected()) is False
     assert manual.logo_url().endswith("interpretation/img/manual-mark.svg")
     assert manual.badge() == RoomInterpretation.INTERPRETER_MANUAL
     assert manual.external_link(None, None, None) == ("", "")
