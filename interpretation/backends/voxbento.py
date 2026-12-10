@@ -73,8 +73,6 @@ class VoxbentoBackend(InterpreterBackend):
 
         from .voxbento_oauth import VoxbentoTemporarilyUnavailable
 
-        if not self.can_sync_room(event):
-            raise VoxbentoError("VoxBento is not connected for this event.")
         try:
             needs_retry = _do_sync_single_room_to_voxbento(
                 interpretation.room_id, event.id, "upsert", room_instance=interpretation.room
