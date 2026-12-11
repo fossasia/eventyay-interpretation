@@ -98,6 +98,8 @@ def _raise_appropriate_exception(msg: str, event_id: int = None):
 
 def _sync_now(room, being_saved: bool = False) -> None:
     """Sync while the organizer waits, so that a refused change can be shown. Try again later if VoxBento is down."""
+    from .backends.voxbento_oauth import VoxbentoRoomRejected
+
     room_id, event_id = room.pk, room.event_id
     try:
         needs_retry = _do_sync_single_room_to_voxbento(
@@ -105,6 +107,9 @@ def _sync_now(room, being_saved: bool = False) -> None:
         )
     except ActiveSessionConflict as e:
         _raise_appropriate_exception(str(e), event_id)
+    except VoxbentoRoomRejected:
+        # Already logged and flagged in the sync; retrying won't help.
+        return
     if needs_retry:
         transaction.on_commit(lambda: sync_single_room_to_voxbento.delay(room_id, event_id, "upsert"))
 
@@ -128,6 +133,7 @@ def room_pre_save(sender, instance, **kwargs):
         return
     if PLUGIN_MODULE not in instance.event.get_plugins() or not is_interpretation_enabled(instance.event):
         return
+
     instance._was_deleted = Room.objects.filter(pk=instance.pk, deleted=True).exists()
     if not instance.deleted and not instance._was_deleted:
         _sync_now(instance, being_saved=True)

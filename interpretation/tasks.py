@@ -14,6 +14,7 @@ from .backends.voxbento_api import (
     is_webhook_subscription_healthy,
     subscribe_to_voxbento_webhooks,
 )
+from .backends.voxbento_oauth import VoxbentoRoomRejected
 from .room_sync import ActiveSessionConflict, is_connection_ended, link_new_room, mark_disconnected, sync_room
 
 logger = logging.getLogger(__name__)
@@ -179,6 +180,24 @@ def _do_sync_single_room_to_voxbento(room_id: int, event_id: int, action: str, r
             logger.warning(f"Entity does not exist for upsert room {room_id}")
         return False
     except requests.RequestException as e:
+        if (
+            isinstance(e, requests.HTTPError)
+            and e.response is not None
+            and e.response.status_code < 500
+            and e.response.status_code not in (408, 429)
+        ):
+            try:
+                detail = e.response.json()["detail"]
+            except (ValueError, KeyError, TypeError):
+                detail = None
+            if not isinstance(detail, str) or not detail:
+                detail = e.response.text or str(e)
+            detail = detail[:500]
+            logger.error(f"VoxBento refused room {room_id} sync ({e.response.status_code}): {detail}")
+            if not grant.room_sync_failed:
+                grant.room_sync_failed = True
+                grant.save(update_fields=["room_sync_failed"])
+            raise VoxbentoRoomRejected(detail) from e
         logger.warning(f"Request exception when syncing room {room_id}: {e}")
         return True
 
@@ -187,7 +206,7 @@ def _do_sync_single_room_to_voxbento(room_id: int, event_id: int, action: str, r
 def sync_single_room_to_voxbento(self, room_id: int, event_id: int, action: str) -> None:
     try:
         needs_retry = _do_sync_single_room_to_voxbento(room_id, event_id, action)
-    except ActiveSessionConflict:
+    except (ActiveSessionConflict, VoxbentoRoomRejected):
         return
     if needs_retry:
         try:
