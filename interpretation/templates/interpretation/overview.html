@@ -24,14 +24,21 @@
     {% endif %}
     
     {% if voxbento_grant and not voxbento_grant.is_disconnected %}
-        {% if voxbento_grant.event_provisioning_failed or voxbento_grant.webhook_subscription_failed or voxbento_grant.webhook_scope_denied or voxbento_grant.room_sync_failed %}
+        {% if voxbento_grant.event_provisioning_failed or voxbento_grant.webhook_subscription_failed or voxbento_grant.webhook_scope_denied or room_sync_failures %}
             <div class="alert alert-danger" style="margin-top: 20px; margin-bottom: 20px;">
                 <i class="fa fa-exclamation-triangle"></i>
                 <strong>{% trans "VoxBento Connection Issues" %}</strong>:
                 {% if voxbento_grant.event_provisioning_failed %}{% trans "Event provisioning failed" %}. {% endif %}
                 {% if voxbento_grant.webhook_scope_denied %}{% trans "Webhook permission scope denied" %}. {% endif %}
                 {% if voxbento_grant.webhook_subscription_failed %}{% trans "Webhooks not active" %}. {% endif %}
-                {% if voxbento_grant.room_sync_failed %}{% trans "Rooms synchronization failed" %}. {% endif %}
+                {% if room_sync_failures %}
+                    {% trans "Room synchronization failed" %}:
+                    <ul style="margin: 5px 0 0 0;">
+                        {% for status in room_sync_failures %}
+                            <li><strong>{{ status.room.name }}</strong>{% if status.reason %}: {{ status.reason }}{% endif %}</li>
+                        {% endfor %}
+                    </ul>
+                {% endif %}
                 
                 <form method="post" action="" style="display:inline-block; margin-left: 10px; margin-bottom:0;">
                     {% csrf_token %}

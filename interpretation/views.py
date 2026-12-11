@@ -26,7 +26,7 @@ from .interpreter_credentials import (
     clear_interpreter_credentials,
     is_interpreter_configured,
 )
-from .models import RoomInterpretation
+from .models import RoomInterpretation, RoomSyncStatus
 from .room_control import (
     clear_room_interpretation_setup,
     notify_video_room_config_changed,
@@ -643,5 +643,6 @@ class InterpretationRoomSettings(
             "interpreters_url": _interpreters_url(event),
             "is_event_settings": True,
             "voxbento_grant": grant,
+            "room_sync_failures": RoomSyncStatus.objects.filter(room__event=event).select_related("room"),
             **kwargs,
         }

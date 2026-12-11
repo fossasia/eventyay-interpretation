@@ -142,6 +142,24 @@ class ActiveSessionConflict(Exception):
     pass
 
 
+def _sanitize_reason(text, limit: int = 200) -> str:
+    """Make a VoxBento error text safe to store and show: printable, one line, short."""
+    cleaned = " ".join("".join(ch if ch.isprintable() else " " for ch in str(text or "")).split())
+    return cleaned if len(cleaned) <= limit else cleaned[: limit - 1] + "\u2026"
+
+
+def _mark_room_sync_failed(room_id: int, reason) -> None:
+    from .models import RoomSyncStatus
+
+    RoomSyncStatus.objects.update_or_create(room_id=room_id, defaults={"reason": _sanitize_reason(reason)})
+
+
+def _clear_room_sync_failed(room_id: int) -> None:
+    from .models import RoomSyncStatus
+
+    RoomSyncStatus.objects.filter(room_id=room_id).delete()
+
+
 def _extract_langs_from_module_config(module_config) -> set:
     """Extract language codes from an Eventyay Room module_config list."""
     langs = set()
@@ -244,9 +262,8 @@ def _do_sync_single_room_to_voxbento(
             if langs_being_removed:
                 # A language with an active session is being deleted — block the save.
                 logger.error("VoxBento refused to sync room %s due to active session. Aborting.", room_id)
-                grant.room_sync_failed = True
-                grant.save(update_fields=["room_sync_failed"])
                 detail = response_data.get("detail", "Cannot remove language while it has an active session running.")
+                _mark_room_sync_failed(room.id, detail)
                 raise ActiveSessionConflict(detail)
             else:
                 # 409 with no language deletions = stale VoxBento registry state. Safe to ignore.
@@ -256,10 +273,8 @@ def _do_sync_single_room_to_voxbento(
                 )
                 return False
 
-        # On success, clear the sync failure flag if it was previously set
-        if grant.room_sync_failed:
-            grant.room_sync_failed = False
-            grant.save(update_fields=["room_sync_failed"])
+        # On success, clear only this room's failure
+        _clear_room_sync_failed(room.id)
 
         if response_data and "booths" in response_data:
             base_url = get_voxbento_base_url(event).rstrip("/")
@@ -360,11 +375,5 @@ def sync_single_room_to_voxbento(self, room_id: int, event_id: int, action: str)
             self.retry()
         except MaxRetriesExceededError:
             logger.error(f"Max retries exceeded syncing room {room_id}")
-            try:
-                event = Event._base_manager.get(pk=event_id)
-                if hasattr(event, "voxbento_oauth_grant"):
-                    grant = event.voxbento_oauth_grant
-                    grant.room_sync_failed = True
-                    grant.save(update_fields=["room_sync_failed"])
-            except Event.DoesNotExist:
-                pass
+            if Room.objects.filter(id=room_id).exists():
+                _mark_room_sync_failed(room_id, "VoxBento could not be reached after several attempts.")
