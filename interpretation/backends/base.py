@@ -53,3 +53,18 @@ class InterpreterBackend:
 
     def credentials_server_label(self, event: Event) -> str:
         return ""
+
+    def logo_url(self) -> str:
+        return ""
+
+    def badge(self) -> str:
+        return ""
+
+    def can_sync_room(self, event: Event | None = None) -> bool:
+        return False
+
+    def connection_base_url(self, event: Event) -> str:
+        return ""
+
+    def external_link(self, event: Event, room, interpretation, base_url: str = "") -> tuple[str, str]:
+        return "", ""

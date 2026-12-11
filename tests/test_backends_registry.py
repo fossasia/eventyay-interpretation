@@ -32,6 +32,23 @@ def test_is_registered_interpreter():
     assert is_registered_interpreter("unknown") is False
 
 
+def test_organiser_metadata_comes_from_the_backend():
+    voxbento = get_backend(RoomInterpretation.INTERPRETER_VOXBENTO)
+    manual = get_backend(RoomInterpretation.INTERPRETER_MANUAL)
+    assert voxbento.logo_url().endswith("interpretation/img/voxbento-room.svg")
+    assert voxbento.badge() == RoomInterpretation.INTERPRETER_VOXBENTO
+    assert voxbento.can_sync_room() is True
+
+    class Disconnected:
+        voxbento_oauth_grant = None
+
+    assert voxbento.can_sync_room(Disconnected()) is False
+    assert manual.logo_url().endswith("interpretation/img/manual-mark.svg")
+    assert manual.badge() == RoomInterpretation.INTERPRETER_MANUAL
+    assert manual.external_link(None, None, None) == ("", "")
+    assert manual.can_sync_room() is False
+
+
 def test_susi_backend_exposes_event_credentials():
     backend = get_backend(RoomInterpretation.INTERPRETER_SUSI)
     assert isinstance(backend, SusiBackend)
