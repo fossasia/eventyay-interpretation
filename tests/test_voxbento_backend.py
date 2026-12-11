@@ -17,7 +17,7 @@ from interpretation.backends.voxbento_credentials import (
     save_voxbento_credentials,
     voxbento_server_host,
 )
-from interpretation.backends.voxbento_oauth import VoxbentoRoomRejected
+from interpretation.backends.voxbento_oauth import VoxbentoReauthorizationRequired, VoxbentoRoomRejected
 from interpretation.models import VoxbentoOAuthGrant
 from interpretation.tasks import _do_sync_single_room_to_voxbento, sync_single_room_to_voxbento
 
@@ -99,12 +99,30 @@ def test_do_sync_single_room_500_retries(event, connected_room):
 
 def test_sync_single_room_task_does_not_retry_on_rejected():
     with (
-        patch("interpretation.tasks._do_sync_single_room_to_voxbento", side_effect=VoxbentoRoomRejected("bad")),
+        patch(
+            "interpretation.tasks._do_sync_single_room_to_voxbento", side_effect=VoxbentoRoomRejected("bad")
+        ) as mock_sync,
         patch.object(sync_single_room_to_voxbento, "retry") as mock_retry,
     ):
         sync_single_room_to_voxbento(1, 1, "upsert")
 
+    mock_sync.assert_called_once_with(1, 1, "upsert")
     mock_retry.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_do_sync_single_room_401_marks_needs_reauth(event, connected_room):
+    grant = VoxbentoOAuthGrant.objects.create(event=event)
+    resp = MagicMock(status_code=401, text="Unauthorized")
+    exc = requests.HTTPError(response=resp)
+
+    with patch("interpretation.tasks.sync_voxbento_room", side_effect=exc):
+        with pytest.raises(VoxbentoReauthorizationRequired):
+            _do_sync_single_room_to_voxbento(connected_room.id, event.id, "upsert")
+
+    grant.refresh_from_db()
+    assert grant.needs_reauth is True
+    assert grant.room_sync_failed is False
 
 
 @pytest.mark.django_db
@@ -113,9 +131,12 @@ def test_room_interpretation_save_swallows_rejection(connected_room):
     interpretation.source_language = "de"
 
     with (
-        patch("interpretation.signals._do_sync_single_room_to_voxbento", side_effect=VoxbentoRoomRejected("bad")),
+        patch(
+            "interpretation.signals._do_sync_single_room_to_voxbento", side_effect=VoxbentoRoomRejected("bad")
+        ) as mock_sync,
         patch("interpretation.signals.sync_single_room_to_voxbento.delay") as mock_delay,
     ):
         interpretation.save()
 
+    mock_sync.assert_called_once()
     mock_delay.assert_not_called()
