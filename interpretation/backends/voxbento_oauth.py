@@ -41,7 +41,7 @@ def call_voxbento_refresh(refresh_token, base_url):
                 "client_secret": client_secret,
                 "refresh_token": refresh_token,
             },
-            timeout=20.0,
+            timeout=(5.0, 15.0),
         )
     except requests.RequestException as e:
         logger.warning(f"Network error refreshing VoxBento token: {e}")
@@ -82,7 +82,7 @@ def get_valid_access_token(grant_id):
 
     lock_key = f"voxbento:refresh:{grant_id}"
     try:
-        with _get_cache_lock(lock_key, timeout=25, blocking_timeout=22):
+        with _get_cache_lock(lock_key, timeout=30, blocking_timeout=25):
             grant.refresh_from_db()
 
             # Re-check after acquiring lock

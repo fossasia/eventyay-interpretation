@@ -113,6 +113,7 @@ def test_voxbento_refresh_uses_extended_timeout_and_lock(empty_event):
         token = get_valid_access_token(grant.id)
 
     assert token == "new_access"
-    assert seen["post_timeout"] == 20.0
-    assert seen["lock_timeout"] > seen["post_timeout"]
-    assert seen["lock_blocking_timeout"] > seen["post_timeout"]
+    assert seen["post_timeout"] == (5.0, 15.0)
+    total_timeout = sum(seen["post_timeout"])
+    assert seen["lock_timeout"] > total_timeout
+    assert seen["lock_blocking_timeout"] > total_timeout
