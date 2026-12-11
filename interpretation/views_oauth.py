@@ -259,7 +259,7 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
                     f"voxbento:refresh:{existing_grant.id}" if existing_grant else f"voxbento:refresh:new:{event.id}"
                 )
                 try:
-                    with _get_cache_lock(lock_key, timeout=10, blocking_timeout=12):
+                    with _get_cache_lock(lock_key, timeout=10, blocking_timeout=32):
                         with transaction.atomic():
                             existing_grant = VoxbentoOAuthGrant.objects.select_for_update().filter(event=event).first()
                             old_access_token = existing_grant.access_token if existing_grant else None
