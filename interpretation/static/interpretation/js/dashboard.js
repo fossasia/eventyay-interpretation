@@ -86,21 +86,30 @@ document.addEventListener('click', function (event) {
     button.setAttribute('aria-expanded', open ? 'true' : 'false');
 }, true);
 
-document.addEventListener('DOMContentLoaded', function () {
+function placeInterpretationMessages() {
     const showingRooms = window.location.hash === '#rooms' || window.location.search.indexOf('room=') !== -1;
     const messageTarget = document.getElementById(showingRooms ? 'rooms' : 'services');
+    if (!messageTarget) return;
     const flashes = [];
-    document.querySelectorAll('#page-wrapper .container-fluid > .alert > .flash-message-text').forEach(function (text) {
-        if (text.parentElement) flashes.push(text.parentElement);
+    document.querySelectorAll('.flash-message-text').forEach(function (text) {
+        const alert = text.closest ? text.closest('.alert') : null;
+        if (!alert || alert.closest('.interpretation-content')) return;
+        flashes.push(alert);
     });
-    if (messageTarget && flashes.length) {
-        const holder = document.createElement('div');
+    if (!flashes.length) return;
+    let holder = messageTarget.querySelector('.interpretation-tab-messages');
+    if (!holder) {
+        holder = document.createElement('div');
         holder.className = 'interpretation-tab-messages';
-        flashes.forEach(function (alert) {
-            holder.appendChild(alert);
-        });
         messageTarget.insertBefore(holder, messageTarget.firstChild);
     }
+    flashes.forEach(function (alert) {
+        holder.appendChild(alert);
+    });
+}
+
+document.addEventListener('DOMContentLoaded', function () {
+    placeInterpretationMessages();
 
     // Auto-dismiss success alerts after 5 seconds
     const successAlerts = document.querySelectorAll('.alert-success');
