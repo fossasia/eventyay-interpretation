@@ -19,6 +19,7 @@ pytestmark = pytest.mark.django_db
 
 WEBHOOK_SECRET = "whsec-test"
 NOTIFY_TARGET = "interpretation.room_control.notify_video_room_config_changed"
+SYNC_TARGET = "interpretation.signals._do_sync_single_room_to_voxbento"
 
 
 @pytest.fixture
@@ -126,3 +127,19 @@ def test_webhook_room_resync_rate_limiting(event):
         room2 = view._get_room_from_booth_id(event, f"{event.slug}-99999-en")
         assert room2 is None
         assert mock_sync.call_count == 1
+
+
+def test_webhook_status_update_does_not_sync_back_to_voxbento(client, event, connected_room, grant):
+    with patch(NOTIFY_TARGET), patch(SYNC_TARGET) as sync:
+        response = _post_webhook(client, event, connected_room, "booth.transcription.started", session_id="sess-1")
+
+    assert response.status_code == 200
+    sync.assert_not_called()
+
+
+def test_config_change_still_syncs_to_voxbento(connected_room, interpretation):
+    interpretation.source_language = "de"
+    with patch(SYNC_TARGET, return_value=False) as sync:
+        interpretation.save()
+
+    sync.assert_called_once()
