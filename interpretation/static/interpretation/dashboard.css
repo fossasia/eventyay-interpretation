@@ -164,10 +164,12 @@ html.embedded-view .interpretation-content--services-only .search-container {
     text-align: center;
 }
 
-.tab-content {
-    border: none;
-    padding: 0;
-    background: transparent;
+.interpretation-content .tab-content {
+    border: 1px solid #dddddd;
+    border-top: none;
+    border-radius: 0 0 5px 5px;
+    padding: 12px 16px 16px 16px;
+    background: #ffffff;
     box-shadow: none;
 }
 .interpretation-content {
