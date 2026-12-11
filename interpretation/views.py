@@ -10,7 +10,7 @@ from django.views import View
 from eventyay.control.permissions import EventPermissionRequiredMixin
 
 from .backends import get_backend, list_available_interpreters
-from .backends.voxbento_oauth import VoxbentoTemporarilyUnavailable
+from .backends.voxbento_oauth import VoxbentoRoomRejected, VoxbentoTemporarilyUnavailable
 from .dashboard_stats import build_overview_context
 from .forms import (
     EVENT_SETTINGS_SAVE_KEY,
@@ -549,6 +549,12 @@ class InterpretationRoomSettings(
             backend = get_backend(interpretation.interpreter)
             try:
                 backend.sync_booths(event, interpretation)
+            except VoxbentoRoomRejected as exc:
+                messages.error(
+                    request,
+                    _("VoxBento rejected this room: %(reason)s") % {"reason": exc},
+                )
+                return redirect(redirect_url)
             except VoxbentoTemporarilyUnavailable:
                 messages.error(request, _("VoxBento is temporarily unavailable. Please try saving again later."))
                 return redirect(redirect_url)

@@ -18,6 +18,12 @@ class VoxbentoTemporarilyUnavailable(requests.RequestException):
     pass
 
 
+class VoxbentoRoomRejected(Exception):
+    """Raised when VoxBento permanently rejects a room sync (4xx other than 408/429)."""
+
+    pass
+
+
 class VoxbentoReauthorizationRequired(requests.RequestException):
     """Raised when the OAuth token is invalid/revoked and user must re-authenticate."""
 

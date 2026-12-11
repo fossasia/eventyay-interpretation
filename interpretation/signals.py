@@ -97,7 +97,7 @@ def room_interpretation_post_save(sender, instance, created, **kwargs):
     if not is_interpretation_enabled(instance.room.event):
         return
 
-    from interpretation.backends.voxbento_oauth import VoxbentoReauthorizationRequired
+    from interpretation.backends.voxbento_oauth import VoxbentoReauthorizationRequired, VoxbentoRoomRejected
 
     needs_retry = False
     try:
@@ -110,6 +110,9 @@ def room_interpretation_post_save(sender, instance, created, **kwargs):
         )
     except ActiveSessionConflict as e:
         _raise_appropriate_exception(str(e), instance.room.event_id)
+    except VoxbentoRoomRejected:
+        # Already logged and flagged in the sync; retrying won't help.
+        return
     except VoxbentoReauthorizationRequired:
         _raise_appropriate_exception(
             "VoxBento authorization expired. Please reconnect your account in settings.", instance.room.event_id
@@ -137,7 +140,7 @@ def room_pre_save(sender, instance, **kwargs):
         except Exception:
             old_module_config = None
 
-    from interpretation.backends.voxbento_oauth import VoxbentoReauthorizationRequired
+    from interpretation.backends.voxbento_oauth import VoxbentoReauthorizationRequired, VoxbentoRoomRejected
 
     if not instance.pk:
         # Handled in post_save
@@ -154,6 +157,9 @@ def room_pre_save(sender, instance, **kwargs):
         )
     except ActiveSessionConflict as e:
         _raise_appropriate_exception(str(e), instance.event_id)
+    except VoxbentoRoomRejected:
+        # Already logged and flagged in the sync; retrying won't help.
+        return
     except VoxbentoReauthorizationRequired:
         _raise_appropriate_exception(
             "VoxBento authorization expired. Please reconnect your account in settings.", instance.event_id

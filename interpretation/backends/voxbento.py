@@ -37,7 +37,7 @@ class VoxbentoBackend(InterpreterBackend):
     def sync_booths(self, event, interpretation) -> int:
         from interpretation.tasks import ActiveSessionConflict, _do_sync_single_room_to_voxbento
 
-        from .voxbento_oauth import VoxbentoTemporarilyUnavailable
+        from .voxbento_oauth import VoxbentoRoomRejected, VoxbentoTemporarilyUnavailable
 
         try:
             needs_retry = _do_sync_single_room_to_voxbento(
@@ -46,6 +46,8 @@ class VoxbentoBackend(InterpreterBackend):
             if needs_retry:
                 raise VoxbentoTemporarilyUnavailable("Network error connecting to VoxBento API")
             return len(interpretation.target_languages) if interpretation.target_languages else 1
+        except VoxbentoRoomRejected:
+            raise
         except ActiveSessionConflict as e:
             raise Exception(str(e)) from e
         except Exception as e:
