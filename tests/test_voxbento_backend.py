@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 import pytest
 
 from interpretation.backends.registry import (
@@ -14,6 +16,7 @@ from interpretation.backends.voxbento_credentials import (
     save_voxbento_credentials,
     voxbento_server_host,
 )
+from interpretation.backends.voxbento_oauth import VoxbentoTemporarilyUnavailable
 
 
 @pytest.fixture
@@ -61,3 +64,18 @@ def test_voxbento_backend_start(empty_event):
     # The start method for voxbento should return a composite ID
     session_id = backend.start(empty_event, interpretation, stream_url="")
     assert session_id == "my-event-42"
+
+
+def test_voxbento_backend_sync_booths_reraises_temporarily_unavailable(empty_event):
+    backend = get_backend(INTERPRETER_VOXBENTO)
+
+    class DummyInterpretation:
+        room_id = 42
+        room = None
+        target_languages = []
+
+    with (
+        patch("interpretation.tasks._do_sync_single_room_to_voxbento", return_value=True),
+        pytest.raises(VoxbentoTemporarilyUnavailable),
+    ):
+        backend.sync_booths(empty_event, DummyInterpretation())

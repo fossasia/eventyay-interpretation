@@ -46,6 +46,8 @@ class VoxbentoBackend(InterpreterBackend):
             if needs_retry:
                 raise VoxbentoTemporarilyUnavailable("Network error connecting to VoxBento API")
             return len(interpretation.target_languages) if interpretation.target_languages else 1
+        except VoxbentoTemporarilyUnavailable:
+            raise
         except ActiveSessionConflict as e:
             raise Exception(str(e)) from e
         except Exception as e:
