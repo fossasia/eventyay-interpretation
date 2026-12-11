@@ -105,3 +105,17 @@ def test_overview_hides_failures_of_deleted_rooms(organizer_client, dashboard_ur
     room_a.save(update_fields=["deleted"])
 
     assert "Room A" not in organizer_client.get(dashboard_url).content.decode()
+
+
+@pytest.mark.django_db
+def test_a_slower_success_does_not_clear_a_newer_failure(event, two_rooms, monkeypatch):
+    room_a, _room_b = two_rooms
+
+    def success_while_a_newer_sync_fails(*args, **kwargs):
+        RoomSyncStatus.objects.create(room=room_a, reason="newer sync was rejected")
+        return OK
+
+    monkeypatch.setattr(tasks, "sync_voxbento_room", success_while_a_newer_sync_fails)
+    tasks._do_sync_single_room_to_voxbento(room_a.id, event.id, "upsert")
+
+    assert RoomSyncStatus.objects.get(room=room_a).reason == "newer sync was rejected"

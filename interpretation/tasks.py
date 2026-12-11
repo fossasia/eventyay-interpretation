@@ -4,6 +4,7 @@ import redis
 import requests
 from celery import shared_task
 from celery.exceptions import MaxRetriesExceededError
+from django.utils import timezone
 from eventyay.base.models import Event, Room
 
 from .backends.voxbento_api import (
@@ -154,10 +155,11 @@ def _mark_room_sync_failed(room_id: int, reason) -> None:
     RoomSyncStatus.objects.update_or_create(room_id=room_id, defaults={"reason": _sanitize_reason(reason)})
 
 
-def _clear_room_sync_failed(room_id: int) -> None:
+def _clear_room_sync_failed(room_id: int, started) -> None:
+    """Clear failures recorded before this sync started; a newer sync's failure stays."""
     from .models import RoomSyncStatus
 
-    RoomSyncStatus.objects.filter(room_id=room_id).delete()
+    RoomSyncStatus.objects.filter(room_id=room_id, updated__lt=started).delete()
 
 
 def _extract_langs_from_module_config(module_config) -> set:
@@ -231,6 +233,7 @@ def _do_sync_single_room_to_voxbento(
 
         payload["target_languages"] = list(new_lang_set)
 
+        started = timezone.now()
         response_data = sync_voxbento_room(event, room_id, payload)
 
         voxbento_room_id = response_data.get("room_id")
@@ -276,7 +279,7 @@ def _do_sync_single_room_to_voxbento(
         # A real success carries VoxBento's room data; an empty reply means no request was sent
         # (no base URL or token), so keep any recorded failure.
         if response_data:
-            _clear_room_sync_failed(room.id)
+            _clear_room_sync_failed(room.id, started)
 
         if response_data and "booths" in response_data:
             base_url = get_voxbento_base_url(event).rstrip("/")
