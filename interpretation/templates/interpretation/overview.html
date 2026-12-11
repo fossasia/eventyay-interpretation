@@ -17,43 +17,15 @@
       html.embedded-view, html.embedded-view body { background: #fff; }
     </style>
     {{ block.super }}
-    <link rel="stylesheet" type="text/css" href="{% static 'interpretation/dashboard.css' %}?v=20261207_mobile_fix" />
+    <link rel="stylesheet" type="text/css" href="{% static 'interpretation/dashboard.css' %}?v=20261211_rooms" />
     <link rel="stylesheet" href="{% static 'interpretation/css/embedded.css' %}?v=20261207_mobile_fix">
-    <script src="{% static 'interpretation/js/dashboard.js' %}?v=20261207_mobile_fix"></script>
+    <script src="{% static 'interpretation/js/dashboard.js' %}?v=20261211_rooms"></script>
     <script src="{% static 'interpretation/js/embedded.js' %}?v=20261207_mobile_fix"></script>
 {% endblock %}
 
 {% block title %}{% trans "Interpretation" %}{% endblock %}
 
 {% block inside %}
-    
-
-    
-    {% if voxbento_grant and voxbento_grant.needs_reauth %}
-        <div class="alert alert-warning" style="margin-top: 20px; margin-bottom: 20px;">
-            <i class="fa fa-exclamation-triangle"></i> {% trans "VoxBento requires reauthorization. Please reconnect." %}
-        </div>
-    {% endif %}
-    
-    {% if voxbento_grant and not voxbento_grant.is_disconnected %}
-        {% if voxbento_grant.event_provisioning_failed or voxbento_grant.webhook_subscription_failed or voxbento_grant.webhook_scope_denied or voxbento_grant.room_sync_failed %}
-            <div class="alert alert-danger" style="margin-top: 20px; margin-bottom: 20px;">
-                <i class="fa fa-exclamation-triangle"></i>
-                <strong>{% trans "VoxBento Connection Issues" %}</strong>:
-                {% if voxbento_grant.event_provisioning_failed %}{% trans "Event provisioning failed" %}. {% endif %}
-                {% if voxbento_grant.webhook_scope_denied %}{% trans "Webhook permission scope denied" %}. {% endif %}
-                {% if voxbento_grant.webhook_subscription_failed %}{% trans "Webhooks not active" %}. {% endif %}
-                {% if voxbento_grant.room_sync_failed %}{% trans "Rooms synchronization failed" %}. {% endif %}
-                
-                <form method="post" action="" style="display:inline-block; margin-left: 10px; margin-bottom:0;">
-                    {% csrf_token %}
-                    <input type="hidden" name="action" value="sync_all_rooms">
-                    <button type="submit" class="btn btn-default btn-xs"><span class="fa fa-refresh"></span> {% trans "Retry Sync" %}</button>
-                </form>
-            </div>
-        {% endif %}
-    {% endif %}
-
     <div class="interpretation-content interpretation-content--setup{% if services_only %} interpretation-content--services-only{% endif %}">
         {% if not services_only %}
         <ul class="nav nav-tabs" role="tablist">
@@ -68,6 +40,27 @@
 
         <div class="tab-content">
 <div role="tabpanel" class="tab-pane active" id="services">
+    {% if voxbento_grant and voxbento_grant.needs_reauth %}
+        <div class="alert alert-warning" style="margin-top: 0; margin-bottom: 16px;">
+            {% trans "VoxBento requires reauthorization. Please reconnect." %}
+        </div>
+    {% endif %}
+    {% if voxbento_grant and not voxbento_grant.is_disconnected %}
+        {% if voxbento_grant.event_provisioning_failed or voxbento_grant.webhook_subscription_failed or voxbento_grant.webhook_scope_denied or voxbento_grant.room_sync_failed %}
+            <div class="alert alert-danger" style="margin-top: 0; margin-bottom: 16px;">
+                <strong>{% trans "VoxBento Connection Issues" %}</strong>:
+                {% if voxbento_grant.event_provisioning_failed %}{% trans "Event provisioning failed" %}. {% endif %}
+                {% if voxbento_grant.webhook_scope_denied %}{% trans "Webhook permission scope denied" %}. {% endif %}
+                {% if voxbento_grant.webhook_subscription_failed %}{% trans "Webhooks not active" %}. {% endif %}
+                {% if voxbento_grant.room_sync_failed %}{% trans "Rooms synchronization failed" %}. {% endif %}
+                <form method="post" action="" style="display:inline-block; margin-left: 10px; margin-bottom:0;">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="sync_all_rooms">
+                    <button type="submit" class="btn btn-default btn-xs"><span class="fa fa-refresh"></span> {% trans "Retry Sync" %}</button>
+                </form>
+            </div>
+        {% endif %}
+    {% endif %}
     <div style="margin-top: 0; margin-bottom: 16px;">
         <!-- Search Bar -->
         <div class="form-group search-container">
@@ -117,7 +110,6 @@
                     </p>
                     {% if entry.id == "voxbento" and not entry.configured and not voxbento_globally_configured %}
                         <div class="alert alert-warning" style="margin-top: 10px; margin-bottom: 0; font-size: 13px;">
-                            <i class="fa fa-exclamation-triangle"></i>
                             {% trans "VoxBento is not configured in Global Settings. Please ask an administrator to set the VoxBento Base URL and Client ID before connecting." %}
                         </div>
                     {% endif %}
@@ -140,7 +132,7 @@
                                 </button>
                             {% endif %}
                             {% if entry.id == "voxbento" %}
-                                <a href="https://docs.voxbento.com/"
+                                <a href="https://docs.voxbento.com/quickstart"
                                    target="_blank"
                                    rel="noopener noreferrer"
                                    class="btn btn-default">

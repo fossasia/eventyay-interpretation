@@ -71,7 +71,37 @@ if (typeof $ !== 'undefined') {
     });
 }
 
+document.addEventListener('click', function (event) {
+    const button = event.target && event.target.closest ? event.target.closest('.interpretation-room-toggle') : null;
+    if (!button) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const selector = button.getAttribute('data-target');
+    const panel = selector ? document.querySelector(selector) : null;
+    if (!panel) return;
+    const open = !panel.classList.contains('in');
+    panel.classList.toggle('in', open);
+    panel.classList.remove('collapsing');
+    panel.style.height = '';
+    button.setAttribute('aria-expanded', open ? 'true' : 'false');
+}, true);
+
 document.addEventListener('DOMContentLoaded', function () {
+    const showingRooms = window.location.hash === '#rooms' || window.location.search.indexOf('room=') !== -1;
+    const messageTarget = document.getElementById(showingRooms ? 'rooms' : 'services');
+    const flashes = [];
+    document.querySelectorAll('#page-wrapper .container-fluid > .alert > .flash-message-text').forEach(function (text) {
+        if (text.parentElement) flashes.push(text.parentElement);
+    });
+    if (messageTarget && flashes.length) {
+        const holder = document.createElement('div');
+        holder.className = 'interpretation-tab-messages';
+        flashes.forEach(function (alert) {
+            holder.appendChild(alert);
+        });
+        messageTarget.insertBefore(holder, messageTarget.firstChild);
+    }
+
     // Auto-dismiss success alerts after 5 seconds
     const successAlerts = document.querySelectorAll('.alert-success');
     successAlerts.forEach(function (alert) {
@@ -95,16 +125,17 @@ document.addEventListener('DOMContentLoaded', function () {
         }
     }
     const match = window.location.search.match(/room=(\d+)/);
-    if (match && match[1] && typeof $ !== 'undefined') {
-        const roomId = match[1];
-        const $panel = $('#room-panel-' + roomId);
-        if ($panel.length) {
-            setTimeout(function () {
-                $panel.collapse('show');
-                if ($panel[0] && $panel[0].scrollIntoView) {
-                    $panel[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
-                }
-            }, 100);
+    if (match && match[1]) {
+        const panel = document.getElementById('room-panel-' + match[1]);
+        if (panel) {
+            panel.classList.add('in');
+            panel.classList.remove('collapsing');
+            panel.style.height = '';
+            const toggle = document.querySelector('[data-target="#room-panel-' + match[1] + '"]');
+            if (toggle) toggle.setAttribute('aria-expanded', 'true');
+            if (panel.scrollIntoView) {
+                panel.scrollIntoView({ block: 'center' });
+            }
         }
     }
 
@@ -117,7 +148,8 @@ document.addEventListener('DOMContentLoaded', function () {
             const status = roomsStatusFilter && roomsStatusFilter.value ? roomsStatusFilter.value : 'all';
             const blocks = roomsList.querySelectorAll('.interpretation-room-block');
             blocks.forEach(function (block) {
-                const name = (block.getAttribute('data-room-name') || '').toLowerCase();
+                const title = block.querySelector('.room-title');
+                const name = ((title && title.textContent) || block.getAttribute('data-room-name') || '').trim().toLowerCase();
                 const roomStatus = block.getAttribute('data-room-status') || '';
                 const matchesQuery = !query || name.indexOf(query) !== -1;
                 const matchesStatus = status === 'all' || roomStatus === status;
