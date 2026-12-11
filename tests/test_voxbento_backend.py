@@ -140,3 +140,18 @@ def test_room_interpretation_save_swallows_rejection(connected_room):
 
     mock_sync.assert_called_once()
     mock_delay.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_sync_api_returns_400_on_voxbento_room_rejected(organizer_client, event, connected_room):
+    url = (
+        f"/api/v1/organizers/{event.organizer.slug}/events/{event.slug}/rooms/{connected_room.pk}/interpretation/sync/"
+    )
+    with patch(
+        "interpretation.backends.voxbento.VoxbentoBackend.sync_booths",
+        side_effect=VoxbentoRoomRejected("Unsupported language: Persian"),
+    ):
+        response = organizer_client.post(url)
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Unsupported language: Persian"
