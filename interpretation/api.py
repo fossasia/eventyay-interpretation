@@ -156,7 +156,7 @@ class RoomInterpretationViewSet(PretalxViewSetMixin, viewsets.ViewSet):
             return Response({"detail": "Room is not configured for VoxBento."}, status=400)
 
         backend = get_backend(interpretation.interpreter)
-        from .backends.voxbento_oauth import VoxbentoTemporarilyUnavailable
+        from .backends.voxbento_oauth import VoxbentoRoomRejected, VoxbentoTemporarilyUnavailable
 
         try:
             synced_count = backend.sync_booths(self.event, interpretation)
@@ -165,6 +165,8 @@ class RoomInterpretationViewSet(PretalxViewSetMixin, viewsets.ViewSet):
                     {"detail": "Failed to sync any booths with Voxbento. Check credentials or network."},
                     status=400,
                 )
+        except VoxbentoRoomRejected as exc:
+            return Response({"detail": str(exc)}, status=400)
         except VoxbentoTemporarilyUnavailable:
             return Response({"detail": "VoxBento is temporarily unavailable."}, status=503)
         except Exception as e:
