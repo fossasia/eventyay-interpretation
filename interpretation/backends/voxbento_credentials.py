@@ -89,7 +89,7 @@ def clear_voxbento_credentials(event: Event) -> None:
         import redis.exceptions
 
         try:
-            with _get_cache_lock(lock_key, timeout=22, blocking_timeout=24):
+            with _get_cache_lock(lock_key, timeout=22, blocking_timeout=32):
                 grant.refresh_from_db()
 
                 # Best effort revoke and webhook delete
