@@ -18,7 +18,11 @@ from interpretation.backends.voxbento_credentials import (
     save_voxbento_credentials,
     voxbento_server_host,
 )
-from interpretation.backends.voxbento_oauth import VoxbentoRoomRejected, VoxbentoTemporarilyUnavailable
+from interpretation.backends.voxbento_oauth import (
+    VoxbentoReauthorizationRequired,
+    VoxbentoRoomRejected,
+    VoxbentoTemporarilyUnavailable,
+)
 from interpretation.models import VoxbentoOAuthGrant
 from interpretation.tasks import _do_sync_single_room_to_voxbento, sync_single_room_to_voxbento
 
@@ -163,6 +167,21 @@ def test_sync_single_room_task_does_not_retry_on_rejected():
 
     mock_sync.assert_called_once_with(1, 1, "upsert")
     mock_retry.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_do_sync_single_room_401_marks_needs_reauth(event, connected_room):
+    grant = VoxbentoOAuthGrant.objects.create(event=event)
+    resp = MagicMock(status_code=401, text="Unauthorized")
+    exc = requests.HTTPError(response=resp)
+
+    with patch("interpretation.tasks.sync_room", side_effect=exc):
+        with pytest.raises(VoxbentoReauthorizationRequired):
+            _do_sync_single_room_to_voxbento(connected_room.id, event.id, "upsert")
+
+    grant.refresh_from_db()
+    assert grant.needs_reauth is True
+    assert grant.room_sync_failed is False
 
 
 @pytest.mark.django_db
