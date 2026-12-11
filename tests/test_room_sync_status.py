@@ -23,6 +23,7 @@ def _sync(event, room, monkeypatch, response):
     return tasks._do_sync_single_room_to_voxbento(room.id, event.id, "upsert")
 
 
+OK = {"room_id": "1"}
 CONFLICT = {"error": 409, "detail": "Booth fr has an active session"}
 
 
@@ -31,7 +32,7 @@ def test_conflict_marks_only_that_room(event, two_rooms, monkeypatch):
     room_a, room_b = two_rooms
     with pytest.raises(tasks.ActiveSessionConflict):
         _sync(event, room_a, monkeypatch, CONFLICT)
-    _sync(event, room_b, monkeypatch, {})
+    _sync(event, room_b, monkeypatch, OK)
 
     assert RoomSyncStatus.objects.get(room=room_a).reason == "Booth fr has an active session"
     assert not RoomSyncStatus.objects.filter(room=room_b).exists()
@@ -43,10 +44,10 @@ def test_another_rooms_success_keeps_the_failure_and_its_own_success_clears_it(e
     with pytest.raises(tasks.ActiveSessionConflict):
         _sync(event, room_a, monkeypatch, CONFLICT)
 
-    _sync(event, room_b, monkeypatch, {})
+    _sync(event, room_b, monkeypatch, OK)
     assert RoomSyncStatus.objects.filter(room=room_a).exists()
 
-    _sync(event, room_a, monkeypatch, {})
+    _sync(event, room_a, monkeypatch, OK)
     assert not RoomSyncStatus.objects.filter(room=room_a).exists()
 
 
@@ -68,8 +69,8 @@ def test_exhausted_retries_mark_only_that_room(event, two_rooms, monkeypatch):
 
 def test_reason_is_one_short_printable_line():
     assert _sanitize_reason("a\n\tb\x00c   d") == "a b c d"
-    long = _sanitize_reason("x" * 500)
-    assert len(long) == 200 and long.endswith("…")
+    long = _sanitize_reason("start-" + "x" * 500 + "-end")
+    assert len(long) == 200 and long.startswith("start-x") and long.endswith("…")
     assert _sanitize_reason(None) == ""
 
 
@@ -83,3 +84,24 @@ def test_overview_shows_failed_room_and_reason(organizer_client, dashboard_url, 
     assert "Room A" in content
     assert "&lt;b&gt;Booth fr&lt;/b&gt; busy" in content
     assert "Room B</strong>" not in content
+
+
+@pytest.mark.django_db
+def test_a_sync_that_sent_no_request_keeps_the_failure(event, two_rooms, monkeypatch):
+    room_a, _room_b = two_rooms
+    with pytest.raises(tasks.ActiveSessionConflict):
+        _sync(event, room_a, monkeypatch, CONFLICT)
+
+    _sync(event, room_a, monkeypatch, {})
+
+    assert RoomSyncStatus.objects.filter(room=room_a).exists()
+
+
+@pytest.mark.django_db
+def test_overview_hides_failures_of_deleted_rooms(organizer_client, dashboard_url, two_rooms):
+    room_a, _room_b = two_rooms
+    RoomSyncStatus.objects.create(room=room_a, reason="stale")
+    room_a.deleted = True
+    room_a.save(update_fields=["deleted"])
+
+    assert "Room A" not in organizer_client.get(dashboard_url).content.decode()

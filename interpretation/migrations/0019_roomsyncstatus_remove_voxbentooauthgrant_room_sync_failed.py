@@ -2,6 +2,18 @@ import django.db.models.deletion
 from django.db import migrations, models
 
 
+def keep_old_failure_flags(apps, schema_editor):
+    """The old flag never said which room failed, so mark each of the event's rooms for a re-sync."""
+    Grant = apps.get_model("interpretation", "VoxbentoOAuthGrant")
+    Room = apps.get_model("base", "Room")
+    RoomSyncStatus = apps.get_model("interpretation", "RoomSyncStatus")
+    for grant in Grant.objects.filter(room_sync_failed=True):
+        for room in Room.objects.filter(event_id=grant.event_id, deleted=False):
+            RoomSyncStatus.objects.get_or_create(
+                room=room, defaults={"reason": "An earlier sync failed. Retry the sync to check this room."}
+            )
+
+
 class Migration(migrations.Migration):
 
     dependencies = [
@@ -30,6 +42,7 @@ class Migration(migrations.Migration):
                 "verbose_name_plural": "Room sync statuses",
             },
         ),
+        migrations.RunPython(keep_old_failure_flags, migrations.RunPython.noop),
         migrations.RemoveField(
             model_name="voxbentooauthgrant",
             name="room_sync_failed",

@@ -273,8 +273,10 @@ def _do_sync_single_room_to_voxbento(
                 )
                 return False
 
-        # On success, clear only this room's failure
-        _clear_room_sync_failed(room.id)
+        # A real success carries VoxBento's room data; an empty reply means no request was sent
+        # (no base URL or token), so keep any recorded failure.
+        if response_data:
+            _clear_room_sync_failed(room.id)
 
         if response_data and "booths" in response_data:
             base_url = get_voxbento_base_url(event).rstrip("/")

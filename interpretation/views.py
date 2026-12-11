@@ -643,6 +643,8 @@ class InterpretationRoomSettings(
             "interpreters_url": _interpreters_url(event),
             "is_event_settings": True,
             "voxbento_grant": grant,
-            "room_sync_failures": RoomSyncStatus.objects.filter(room__event=event).select_related("room"),
+            "room_sync_failures": RoomSyncStatus.objects.filter(room__event=event, room__deleted=False).select_related(
+                "room"
+            ),
             **kwargs,
         }
