@@ -226,25 +226,26 @@ def delete_voxbento_event(event: Event) -> None:
     resp.raise_for_status()
 
 
-def sync_voxbento_room(event: Event, room_id: int, payload: dict) -> dict:
+def sync_voxbento_room(event: Event, room_id: int, payload: dict) -> dict | None:
     """
     Upserts the room in VoxBento via PUT /api/v1/events/{event_slug}/rooms/{room_id}
-    Returns the JSON response from VoxBento on success.
+    Returns the JSON response from VoxBento on success, or None when no request was sent
+    (no grant, base URL or access token).
     Raises RequestException on HTTP errors (except 409).
     If 409 is returned (e.g. active session blocking sync), returns {"error": 409}.
     """
     grant = getattr(event, "voxbento_oauth_grant", None)
     if not grant:
-        return {}
+        return None
 
     base_url = get_voxbento_base_url(event)
     if not base_url:
-        return {}
+        return None
 
     api_url = f"{base_url.rstrip('/')}/api/v1/events/{event.slug}/rooms/{room_id}"
     access_token = get_valid_access_token(grant.id)
     if not access_token:
-        return {}
+        return None
 
     headers = {
         "Authorization": f"Bearer {access_token}",

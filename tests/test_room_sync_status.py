@@ -94,7 +94,7 @@ def test_a_sync_that_sent_no_request_keeps_the_failure(event, two_rooms, monkeyp
     with pytest.raises(tasks.ActiveSessionConflict):
         _sync(event, room_a, monkeypatch, CONFLICT)
 
-    _sync(event, room_a, monkeypatch, {})
+    _sync(event, room_a, monkeypatch, None)
 
     assert RoomSyncStatus.objects.filter(room=room_a).exists()
 
@@ -185,3 +185,14 @@ def test_a_rejection_for_a_deleted_room_is_not_stored(event, two_rooms):
     tasks._mark_room_sync_failed(room_a.id + 1000, "no such room")
 
     assert not RoomSyncStatus.objects.exists()
+
+
+@pytest.mark.django_db
+def test_a_success_with_an_empty_body_still_clears_the_failure(event, two_rooms, monkeypatch):
+    room_a, _room_b = two_rooms
+    with pytest.raises(tasks.ActiveSessionConflict):
+        _sync(event, room_a, monkeypatch, CONFLICT)
+
+    _sync(event, room_a, monkeypatch, {})
+
+    assert not RoomSyncStatus.objects.filter(room=room_a).exists()

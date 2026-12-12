@@ -256,6 +256,9 @@ def _do_sync_single_room_to_voxbento(
 
         started = timezone.now()
         response_data = sync_voxbento_room(event, room_id, payload)
+        if response_data is None:
+            # No request went out (no base URL or token): keep any recorded failure.
+            return False
 
         voxbento_room_id = response_data.get("room_id")
         if (
@@ -297,10 +300,7 @@ def _do_sync_single_room_to_voxbento(
                 )
                 return False
 
-        # A real success carries VoxBento's room data; an empty reply means no request was sent
-        # (no base URL or token), so keep any recorded failure.
-        if response_data:
-            _clear_room_sync_failed(room.id, started)
+        _clear_room_sync_failed(room.id, started)
 
         if response_data and "booths" in response_data:
             base_url = get_voxbento_base_url(event).rstrip("/")
