@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import logging
 
 from csp.decorators import csp_update
@@ -551,6 +553,9 @@ class InterpretationRoomSettings(
                 backend.sync_booths(event, interpretation)
             except VoxbentoTemporarilyUnavailable:
                 messages.error(request, _("VoxBento is temporarily unavailable. Please try saving again later."))
+                return redirect(redirect_url)
+            except Exception as e:
+                messages.error(request, _("VoxBento sync failed: %(error)s") % {"error": str(e)})
                 return redirect(redirect_url)
 
         messages.success(

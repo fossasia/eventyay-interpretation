@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import logging
 
 import redis
@@ -170,7 +172,8 @@ def _rejection_reason(response) -> str:
 def _mark_room_sync_failed(room_id: int, reason) -> None:
     from .models import RoomSyncStatus
 
-    RoomSyncStatus.objects.update_or_create(room_id=room_id, defaults={"reason": _sanitize_reason(reason)})
+    if Room.objects.filter(id=room_id).exists():  # the room may have been deleted meanwhile
+        RoomSyncStatus.objects.update_or_create(room_id=room_id, defaults={"reason": _sanitize_reason(reason)})
 
 
 def _clear_room_sync_failed(room_id: int, started) -> None:
@@ -410,5 +413,4 @@ def sync_single_room_to_voxbento(self, room_id: int, event_id: int, action: str)
             self.retry()
         except MaxRetriesExceededError:
             logger.error(f"Max retries exceeded syncing room {room_id}")
-            if Room.objects.filter(id=room_id).exists():
-                _mark_room_sync_failed(room_id, "VoxBento could not be reached after several attempts.")
+            _mark_room_sync_failed(room_id, "VoxBento could not be reached after several attempts.")

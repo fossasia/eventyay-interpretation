@@ -1,5 +1,7 @@
 """Per-room VoxBento sync failure state (#171)."""
 
+from __future__ import annotations
+
 import pytest
 
 from interpretation import tasks
@@ -160,3 +162,26 @@ def test_a_retryable_http_error_is_retried_without_a_status(event, two_rooms, mo
 
     assert tasks._do_sync_single_room_to_voxbento(room_a.id, event.id, "upsert") is True
     assert not RoomSyncStatus.objects.filter(room=room_a).exists()
+
+
+@pytest.mark.django_db
+def test_sync_booths_reports_a_rejection_instead_of_a_count(event, two_rooms, monkeypatch):
+    from types import SimpleNamespace
+
+    from interpretation.backends.voxbento import VoxbentoBackend
+
+    room_a, _room_b = two_rooms
+    error = _http_error(422, b'{"detail": "Language xx is not supported"}')
+    monkeypatch.setattr(tasks, "sync_voxbento_room", _raise(error))
+    interpretation = SimpleNamespace(room=room_a, room_id=room_a.id, target_languages=["fr"])
+
+    with pytest.raises(Exception, match="Language xx is not supported"):
+        VoxbentoBackend().sync_booths(event, interpretation)
+
+
+@pytest.mark.django_db
+def test_a_rejection_for_a_deleted_room_is_not_stored(event, two_rooms):
+    room_a, _room_b = two_rooms
+    tasks._mark_room_sync_failed(room_a.id + 1000, "no such room")
+
+    assert not RoomSyncStatus.objects.exists()

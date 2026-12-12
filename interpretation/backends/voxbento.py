@@ -45,6 +45,11 @@ class VoxbentoBackend(InterpreterBackend):
             )
             if needs_retry:
                 raise VoxbentoTemporarilyUnavailable("Network error connecting to VoxBento API")
+            from interpretation.models import RoomSyncStatus
+
+            rejected = RoomSyncStatus.objects.filter(room_id=interpretation.room_id).first()
+            if rejected:
+                raise Exception(rejected.reason)
             return len(interpretation.target_languages) if interpretation.target_languages else 1
         except ActiveSessionConflict as e:
             raise Exception(str(e)) from e
