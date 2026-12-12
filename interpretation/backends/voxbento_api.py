@@ -164,8 +164,10 @@ def create_voxbento_event(event: Event) -> None:
                 if u.email:
                     organizer_emails.add(u.email.lower().strip())
 
-    payload = {
-        "slug": event.slug,
+   org_id = getattr(getattr(event, "organizer", None), "id", None) or getattr(getattr(event, "organizer", None), "slug", None)
+unique_slug = f"{org_id}-{event.slug}-{event.id}" if org_id else f"{event.slug}-{event.id}"
+payload = {
+    "slug": unique_slug,
         "name": str(event.name),
         "organizer_emails": list(organizer_emails),
     }
