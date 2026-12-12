@@ -119,3 +119,44 @@ def test_a_slower_success_does_not_clear_a_newer_failure(event, two_rooms, monke
     tasks._do_sync_single_room_to_voxbento(room_a.id, event.id, "upsert")
 
     assert RoomSyncStatus.objects.get(room=room_a).reason == "newer sync was rejected"
+
+
+def _http_error(status, body=b""):
+    import requests
+
+    response = requests.Response()
+    response.status_code = status
+    response._content = body
+    return requests.HTTPError(response=response)
+
+
+def _raise(error):
+    def fail(*args, **kwargs):
+        raise error
+
+    return fail
+
+
+@pytest.mark.django_db
+def test_a_permanent_rejection_is_stored_with_its_reason_and_not_retried(event, two_rooms, monkeypatch):
+    room_a, room_b = two_rooms
+    error = _http_error(422, b'{"detail": "Language xx is not supported"}')
+    monkeypatch.setattr(tasks, "sync_voxbento_room", _raise(error))
+
+    needs_retry = tasks._do_sync_single_room_to_voxbento(room_a.id, event.id, "upsert")
+
+    assert needs_retry is False
+    assert RoomSyncStatus.objects.get(room=room_a).reason == (
+        "VoxBento rejected the sync (HTTP 422): Language xx is not supported"
+    )
+    assert not RoomSyncStatus.objects.filter(room=room_b).exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("status", [401, 408, 429, 500, 503])
+def test_a_retryable_http_error_is_retried_without_a_status(event, two_rooms, monkeypatch, status):
+    room_a, _room_b = two_rooms
+    monkeypatch.setattr(tasks, "sync_voxbento_room", _raise(_http_error(status)))
+
+    assert tasks._do_sync_single_room_to_voxbento(room_a.id, event.id, "upsert") is True
+    assert not RoomSyncStatus.objects.filter(room=room_a).exists()

@@ -149,6 +149,24 @@ def _sanitize_reason(text, limit: int = 200) -> str:
     return cleaned if len(cleaned) <= limit else cleaned[: limit - 1] + "\u2026"
 
 
+# Statuses a retry can fix; the rest of 4xx means VoxBento refuses this payload every time.
+_RETRYABLE_CLIENT_ERRORS = (401, 408, 429)
+
+
+def _rejection_reason(response) -> str:
+    """VoxBento's own explanation of a refused sync, falling back to the status code."""
+    detail = ""
+    try:
+        body = response.json()
+        if isinstance(body, dict):
+            detail = body.get("detail") or body.get("message") or body.get("error") or ""
+        if isinstance(detail, (list, dict)):
+            detail = str(detail)
+    except ValueError:
+        detail = response.text or ""
+    return f"VoxBento rejected the sync (HTTP {response.status_code})" + (f": {detail}" if detail else "")
+
+
 def _mark_room_sync_failed(room_id: int, reason) -> None:
     from .models import RoomSyncStatus
 
@@ -364,6 +382,18 @@ def _do_sync_single_room_to_voxbento(
         if action != "delete":
             logger.warning(f"Entity does not exist for upsert room {room_id}")
         return False
+    except requests.HTTPError as e:
+        response = e.response
+        if (
+            response is not None
+            and 400 <= response.status_code < 500
+            and response.status_code not in _RETRYABLE_CLIENT_ERRORS
+        ):
+            logger.warning(f"VoxBento rejected the sync of room {room_id}: HTTP {response.status_code}")
+            _mark_room_sync_failed(room_id, _rejection_reason(response))
+            return False
+        logger.warning(f"Request exception when syncing room {room_id}: {e}")
+        return True
     except requests.RequestException as e:
         logger.warning(f"Request exception when syncing room {room_id}: {e}")
         return True
