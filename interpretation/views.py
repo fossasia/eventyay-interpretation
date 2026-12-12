@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import logging
 
 from csp.decorators import csp_update
@@ -26,7 +28,7 @@ from .interpreter_credentials import (
     clear_interpreter_credentials,
     is_interpreter_configured,
 )
-from .models import RoomInterpretation
+from .models import RoomInterpretation, RoomSyncStatus
 from .room_control import (
     clear_room_interpretation_setup,
     notify_video_room_config_changed,
@@ -552,6 +554,9 @@ class InterpretationRoomSettings(
             except VoxbentoTemporarilyUnavailable:
                 messages.error(request, _("VoxBento is temporarily unavailable. Please try saving again later."))
                 return redirect(redirect_url)
+            except Exception as e:
+                messages.error(request, _("VoxBento sync failed: %(error)s") % {"error": str(e)})
+                return redirect(redirect_url)
 
         messages.success(
             request,
@@ -643,5 +648,8 @@ class InterpretationRoomSettings(
             "interpreters_url": _interpreters_url(event),
             "is_event_settings": True,
             "voxbento_grant": grant,
+            "room_sync_failures": RoomSyncStatus.objects.filter(room__event=event, room__deleted=False).select_related(
+                "room"
+            ),
             **kwargs,
         }
