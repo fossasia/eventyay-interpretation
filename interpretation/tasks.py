@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import logging
 
 import redis
@@ -37,14 +39,14 @@ def _mark_connection_failure_flags(event_id: int) -> None:
         logger.error(f"Failed to update grant failure flags for event {event_id}: {err}")
 
 
-def _retry_connection(task, exc: Exception, event_id: int) -> None:
+def _retry_connection(task, exc: Exception, event_id: int, rooms_queued: bool) -> None:
     """Retry task with backoff; on exhaustion mark failure flags and re-raise."""
     if task.request.retries >= task.max_retries:
         logger.error(f"Max retries exceeded syncing VoxBento connection for event {event_id}: {exc}")
         _mark_connection_failure_flags(event_id)
         raise exc
     try:
-        task.retry(exc=exc)
+        task.retry(exc=exc, kwargs={"rooms_queued": rooms_queued})
     except (MaxRetriesExceededError, requests.RequestException, redis.exceptions.LockError):
         logger.error(f"Max retries exceeded syncing VoxBento connection for event {event_id}: {exc}")
         _mark_connection_failure_flags(event_id)
@@ -52,9 +54,10 @@ def _retry_connection(task, exc: Exception, event_id: int) -> None:
 
 
 @shared_task(bind=True, max_retries=5, retry_backoff=True)
-def sync_voxbento_connection(self, event_id: int) -> None:
+def sync_voxbento_connection(self, event_id: int, rooms_queued: bool = False) -> None:
     """
     Background task to sync the VoxBento OAuth connection.
+    Retries pass rooms_queued so that a failing webhook subscription doesn't sync the rooms again.
     """
     try:
         event = Event._base_manager.get(pk=event_id)
@@ -73,7 +76,7 @@ def sync_voxbento_connection(self, event_id: int) -> None:
                 and e.response.status_code not in (408, 429)
             ):
                 raise
-            _retry_connection(self, e, event_id)
+            _retry_connection(self, e, event_id, rooms_queued)
 
         # Reload grant to ensure we have latest flags
         grant.refresh_from_db()
@@ -81,6 +84,11 @@ def sync_voxbento_connection(self, event_id: int) -> None:
             logger.error(f"Event provisioning failed for event {event_id}. Halting task chain.")
             _mark_connection_failure_flags(event_id)
             return
+
+        # Room sync only needs the event, so don't make it wait for the webhook subscription
+        if not rooms_queued:
+            sync_all_rooms_to_voxbento.delay(event_id)
+            rooms_queued = True
 
         # Subscribe Webhooks
         try:
@@ -99,17 +107,13 @@ def sync_voxbento_connection(self, event_id: int) -> None:
                     webhook_subscription_failed=True
                 )
             else:
-                _retry_connection(self, e, event_id)
+                _retry_connection(self, e, event_id, rooms_queued)
 
         # Reload grant to ensure we have latest webhook flags
         grant.refresh_from_db()
         if (not grant.webhook_subscription_id and not grant.webhook_scope_denied) or grant.webhook_subscription_failed:
-            logger.error(f"Webhook subscription failed for event {event_id}. Halting task chain.")
+            logger.error(f"Webhook subscription failed for event {event_id}. VoxBento status updates won't arrive.")
             _mark_connection_failure_flags(event_id)
-            return
-
-        # Bulk Sync Rooms
-        sync_all_rooms_to_voxbento.delay(event_id)
 
     except Event.DoesNotExist:
         logger.warning(f"Event {event_id} does not exist. Cannot sync VoxBento connection.")
@@ -119,7 +123,7 @@ def sync_voxbento_connection(self, event_id: int) -> None:
         _mark_connection_failure_flags(event_id)
     except (requests.RequestException, redis.exceptions.LockError) as e:
         logger.warning(f"Transient error syncing VoxBento connection for event {event_id}: {e}")
-        _retry_connection(self, e, event_id)
+        _retry_connection(self, e, event_id, rooms_queued)
 
 
 @shared_task(bind=True, max_retries=5, retry_backoff=True)
