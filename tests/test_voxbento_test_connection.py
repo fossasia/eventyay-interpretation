@@ -55,6 +55,8 @@ def test_success_needs_an_answer_from_voxbento(click_test, grant):
     assert "Successfully connected" in message
     assert get.call_args.args[0] == f"https://voxbento.test/api/v1/events/{grant.event.slug}"
     assert get.call_args.kwargs["headers"] == {"Authorization": "Bearer access"}
+    # Following a redirect to a login page would end in a 200 and look like success.
+    assert get.call_args.kwargs["allow_redirects"] is False
 
 
 @pytest.mark.django_db

@@ -151,6 +151,7 @@ def check_voxbento_oauth_connection(event: Event, grant) -> None:
             f"{base_url.rstrip('/')}/api/v1/events/{event.slug}",
             headers={"Authorization": f"Bearer {access_token}"},
             timeout=5.0,
+            allow_redirects=False,
         )
     except VoxbentoReauthorizationRequired as e:
         raise VoxbentoError(reconnect) from e
