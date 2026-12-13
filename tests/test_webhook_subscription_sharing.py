@@ -97,7 +97,7 @@ def other_grant(event, grant, voxbento):
 def reconnect(organizer_client, voxbento):
     """Connect an event again without disconnecting it first, as the "Please reconnect" banner asks."""
 
-    def run(event):
+    def run(event, sync=True):
         settings = GlobalSettingsObject().settings
         settings.set("voxbento_client_id", "test-client")
         settings.set("voxbento_client_secret", "test-secret")
@@ -109,7 +109,7 @@ def reconnect(organizer_client, voxbento):
             patch("interpretation.views_oauth._get_cache_lock", return_value=nullcontext()),
             patch(
                 "interpretation.views_oauth.sync_voxbento_connection.delay",
-                side_effect=lambda event_id: subscribe_to_voxbento_webhooks(Event.objects.get(pk=event_id)),
+                side_effect=lambda event_id: sync and subscribe_to_voxbento_webhooks(Event.objects.get(pk=event_id)),
             ),
             # Outside tests the view runs without a surrounding transaction, so callbacks run at once.
             patch("interpretation.views_oauth.transaction.on_commit", side_effect=lambda callback: callback()),
@@ -157,6 +157,15 @@ def test_reconnect_of_the_only_event_keeps_its_subscription(voxbento, grant, rec
     assert voxbento.subscription_id == 1
     assert grant.webhook_subscription_id == "1"
     assert grant.webhook_secret_key == "whsec_1"
+
+
+@pytest.mark.django_db
+def test_reconnect_keeps_the_secret_until_the_sync_runs(voxbento, grant, reconnect):
+    reconnect(grant.event, sync=False)
+
+    grant.refresh_from_db()
+    assert grant.webhook_secret_key == "whsec_1"
+    assert grant.webhook_subscription_id is None
 
 
 @pytest.mark.django_db

@@ -248,8 +248,8 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
                 "expires_at": expires_at,
                 "needs_reauth": False,
                 "is_disconnected": False,
+                # Makes the sync subscribe again. The old secret stays valid until the sync saves the new one.
                 "webhook_subscription_id": None,
-                "webhook_secret_key": None,
             }
 
             try:
