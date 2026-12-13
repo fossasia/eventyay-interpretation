@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from django import forms
 from django.contrib import messages
 from django.utils.translation import gettext_lazy as _
@@ -37,11 +39,21 @@ def verify_voxbento_connection(event, request) -> None:
 
     grant = VoxbentoOAuthGrant.objects.filter(event=event).first()
     if grant:
-        messages.success(
-            request,
-            _("Successfully connected to VoxBento at %(server)s via OAuth 2.0.")
-            % {"server": voxbento_server_host(event)},
-        )
+        from .backends.voxbento_api import check_voxbento_oauth_connection
+
+        try:
+            check_voxbento_oauth_connection(event, grant)
+        except VoxbentoError as exc:
+            messages.error(
+                request,
+                _("VoxBento connection failed: %(error)s") % {"error": str(exc)},
+            )
+        else:
+            messages.success(
+                request,
+                _("Successfully connected to VoxBento at %(server)s via OAuth 2.0.")
+                % {"server": voxbento_server_host(event)},
+            )
         return
 
     base_url = get_voxbento_base_url(event)
