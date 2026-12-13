@@ -79,7 +79,7 @@ class VoxbentoWebhookReceiverView(View):
 
         grant = self._find_verified_grant(event_slug, timestamp, request.body, signature_v1)
         if grant is None:
-            # Unknown event, disconnected grant, missing secret and wrong signature all look the same to the caller.
+            # Unknown event, missing secret and wrong signature all look the same to the caller.
             return JsonResponse({"detail": "Invalid signature"}, status=401)
 
         event_type = payload.get("event_type")
@@ -96,17 +96,17 @@ class VoxbentoWebhookReceiverView(View):
 
         handler = handlers.get(event_type)
         # Lock the grant row while the handler runs. A disconnect saves the same row, so it either waits for this
-        # request to finish or has already completed, in which case the re-check below rejects the webhook.
+        # request to finish or has already completed, in which case the check below ignores the webhook.
         with transaction.atomic():
-            locked = (
-                VoxbentoOAuthGrant.objects.select_for_update()
-                .select_related("event")
-                .filter(pk=grant.pk, is_disconnected=False)
-                .first()
-            )
+            locked = VoxbentoOAuthGrant.objects.select_for_update().select_related("event").filter(pk=grant.pk).first()
             # A reconnect replaces the secret on the same row, so check it is still the one that signed this request.
             if locked is None or locked.webhook_secret_key != grant.webhook_secret_key:
                 return JsonResponse({"detail": "Invalid signature"}, status=401)
+            if locked.is_disconnected:
+                # Events share one VoxBento subscription, and VoxBento switches it off after repeated failures,
+                # so accept the delivery without applying it.
+                logger.info("Ignoring VoxBento webhook for disconnected event %s: %s", event_slug, event_type)
+                return HttpResponse("OK", status=200)
             if handler:
                 handler(locked.event, data)
 
@@ -114,7 +114,7 @@ class VoxbentoWebhookReceiverView(View):
 
     def _find_verified_grant(self, event_slug, timestamp, body, signature):
         """
-        Return the connected grant whose webhook secret signed this request, or None.
+        Return the grant whose webhook secret signed this request, or None. Connected grants are tried first.
 
         Event slugs are only unique per organizer, so several grants can share one slug;
         the signature decides which of them the request is for.
@@ -123,14 +123,14 @@ class VoxbentoWebhookReceiverView(View):
         signed_prefix = f"{timestamp}.".encode()
         received = signature.encode("utf-8")
         grants = (
-            VoxbentoOAuthGrant.objects.filter(event__slug=event_slug, is_disconnected=False)
+            VoxbentoOAuthGrant.objects.filter(event__slug=event_slug)
             .select_related("event")
-            .order_by("pk")[:MAX_GRANTS_PER_SLUG]
+            .order_by("is_disconnected", "pk")[:MAX_GRANTS_PER_SLUG]
         )
         grants = list(grants)
         if len(grants) == MAX_GRANTS_PER_SLUG:
             logger.warning(
-                "Event slug %s has %s or more connected grants; only the first %s are checked for webhooks",
+                "Event slug %s has %s or more grants; only the first %s are checked for webhooks",
                 event_slug,
                 MAX_GRANTS_PER_SLUG,
                 MAX_GRANTS_PER_SLUG,

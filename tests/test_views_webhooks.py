@@ -106,7 +106,9 @@ def test_interpreter_joined_returns_ok(client, event, connected_room, interpreta
     assert interpretation.backend_config["active_interpreters"][0]["participant_id"] == "p1"
 
 
-def test_webhook_is_rejected_after_the_organizer_disconnects(client, event, connected_room, interpretation, grant):
+def test_webhook_is_accepted_but_ignored_after_the_organizer_disconnects(
+    client, event, connected_room, interpretation, grant
+):
     grant.is_disconnected = True
     grant.save(update_fields=["is_disconnected"])
 
@@ -114,9 +116,45 @@ def test_webhook_is_rejected_after_the_organizer_disconnects(client, event, conn
         response = _post_webhook(client, event, connected_room, "booth.transcription.started", session_id="sess-1")
 
     interpretation.refresh_from_db()
-    assert response.status_code == 401
+    # A failure status would count towards VoxBento switching off the subscription other events still use.
+    assert response.status_code == 200
     assert interpretation.status != RoomInterpretation.STATUS_RUNNING
     notify.assert_not_called()
+
+
+def test_wrong_signature_for_a_disconnected_event_is_rejected(client, event, grant):
+    grant.is_disconnected = True
+    grant.save(update_fields=["is_disconnected"])
+    body = json.dumps({"event_type": "booth.interpreter.joined", "event_slug": event.slug, "data": {}})
+
+    response = _post_raw(client, body, _sign(body, secret="whsec-wrong"))
+
+    assert response.status_code == 401
+
+
+def test_connected_event_wins_over_a_disconnected_one_with_the_same_slug_and_secret(client, event, grant):
+    from eventyay.base.models import Event, Organizer
+
+    other_event = Event.objects.create(
+        organizer=Organizer.objects.create(name="Other Organizer", slug="otherorg"),
+        name="Other Event",
+        slug=event.slug,
+        date_from=event.date_from,
+        date_to=event.date_to,
+        currency="USD",
+        locale="en",
+        email="other@example.com",
+    )
+    VoxbentoOAuthGrant.objects.create(event=other_event, webhook_secret_key=WEBHOOK_SECRET)
+    grant.is_disconnected = True
+    grant.save(update_fields=["is_disconnected"])
+    body = json.dumps({"event_type": "booth.interpreter.joined", "event_slug": event.slug, "data": {}})
+
+    with patch("interpretation.views_webhooks.VoxbentoWebhookReceiverView.handle_interpreter_joined") as handler:
+        response = _post_raw(client, body, _sign(body))
+
+    assert response.status_code == 200
+    handler.assert_called_once_with(other_event, {})
 
 
 def test_non_ascii_signature_is_rejected_instead_of_crashing(client, event, grant):
@@ -294,7 +332,7 @@ def test_unknown_slug_still_does_an_hmac_so_timing_does_not_reveal_connected_slu
     assert hmac_new.call_count == 1
 
 
-def test_webhook_is_rejected_when_the_organizer_disconnects_while_it_is_being_handled(
+def test_webhook_is_ignored_when_the_organizer_disconnects_while_it_is_being_handled(
     client, event, connected_room, interpretation, grant
 ):
     real_find = views_webhooks.VoxbentoWebhookReceiverView._find_verified_grant
@@ -311,7 +349,7 @@ def test_webhook_is_rejected_when_the_organizer_disconnects_while_it_is_being_ha
         response = _post_webhook(client, event, connected_room, "booth.transcription.started", session_id="sess-1")
 
     interpretation.refresh_from_db()
-    assert response.status_code == 401
+    assert response.status_code == 200
     assert interpretation.status != RoomInterpretation.STATUS_RUNNING
     notify.assert_not_called()
 
