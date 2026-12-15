@@ -110,3 +110,41 @@ def test_disconnected_event_asks_to_reconnect(click_test, grant):
     assert not succeeded
     assert "connect to VoxBento again" in message
     get.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_rejected_token_is_flagged_for_reauthorization(click_test, grant):
+    succeeded, _, _ = click_test(_response(401))
+
+    grant.refresh_from_db()
+    assert not succeeded
+    assert grant.needs_reauth
+
+
+@pytest.mark.django_db
+def test_rejected_token_does_not_flag_a_newer_connection(grant):
+    from interpretation.backends.voxbento_api import check_voxbento_oauth_connection
+    from interpretation.backends.voxbento_credentials import VoxbentoError
+
+    def reconnect_meanwhile(*args, **kwargs):
+        VoxbentoOAuthGrant.objects.filter(pk=grant.pk).update(access_token="newer")
+        return _response(401)
+
+    with patch("requests.get", side_effect=reconnect_meanwhile), pytest.raises(VoxbentoError):
+        check_voxbento_oauth_connection(grant.event, grant)
+
+    grant.refresh_from_db()
+    assert not grant.needs_reauth
+
+
+@pytest.mark.django_db
+def test_grant_deleted_during_the_test_asks_to_reconnect(grant):
+    gone = patch(
+        "interpretation.backends.voxbento_api.get_valid_access_token",
+        side_effect=VoxbentoOAuthGrant.DoesNotExist,
+    )
+    with gone, patch("interpretation.forms.messages") as messages:
+        verify_voxbento_connection(grant.event, request=None)
+
+    assert messages.error.called
+    assert "connect to VoxBento again" in str(messages.error.call_args.args[1])

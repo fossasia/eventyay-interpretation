@@ -7,6 +7,8 @@ from urllib.parse import urljoin, urlparse
 
 import requests
 from django.conf import settings
+from django.core.exceptions import ObjectDoesNotExist
+from django.db import transaction
 from django.utils.translation import gettext as _
 from eventyay.base.models import Event
 
@@ -153,7 +155,8 @@ def check_voxbento_oauth_connection(event: Event, grant) -> None:
             timeout=5.0,
             allow_redirects=False,
         )
-    except VoxbentoReauthorizationRequired as e:
+    except (VoxbentoReauthorizationRequired, ObjectDoesNotExist) as e:
+        # ObjectDoesNotExist: the grant was deleted while the test was running.
         raise VoxbentoError(reconnect) from e
     except requests.RequestException as e:
         logger.warning("VoxBento connection test failed for event %s: %s", event.id, e)
@@ -164,6 +167,13 @@ def check_voxbento_oauth_connection(event: Event, grant) -> None:
 
     logger.warning("VoxBento connection test returned %s for event %s", resp.status_code, event.id)
     if resp.status_code == 401:
+        # Only flag the token that was rejected, so a reconnect that just saved a new one is kept.
+        # The token is encrypted, so compare it in Python while holding the row lock.
+        with transaction.atomic():
+            current = type(grant).objects.select_for_update().filter(id=grant.id).first()
+            if current and current.access_token == access_token:
+                current.needs_reauth = True
+                current.save(update_fields=["needs_reauth"])
         raise VoxbentoError(reconnect)
     if resp.status_code == 403:
         raise VoxbentoError(_("The connected VoxBento account doesn't have access to this event."))
