@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import logging
 import os
 import socket
@@ -5,9 +7,12 @@ from urllib.parse import urljoin, urlparse
 
 import requests
 from django.conf import settings
+from django.core.exceptions import ObjectDoesNotExist
+from django.db import transaction
+from django.utils.translation import gettext as _
 from eventyay.base.models import Event
 
-from .voxbento_credentials import get_voxbento_base_url
+from .voxbento_credentials import VoxbentoError, get_voxbento_base_url
 from .voxbento_oauth import VoxbentoReauthorizationRequired, get_valid_access_token
 
 logger = logging.getLogger(__name__)
@@ -126,6 +131,55 @@ def subscribe_to_voxbento_webhooks(event: Event, force: bool = False) -> None:
                 requests.delete(delete_url, headers=del_headers, timeout=5.0)
             except Exception as e:
                 logger.warning("Failed to delete superseded VoxBento webhook %s: %s", old_subscription_id, e)
+
+
+def check_voxbento_oauth_connection(event: Event, grant) -> None:
+    """
+    Reads the event from VoxBento with its OAuth token. Raises VoxbentoError with a user-facing reason on failure.
+    """
+    reconnect = _("The authorization is no longer valid. Please connect to VoxBento again.")
+    unavailable = _("VoxBento can't be reached right now. Please try again later.")
+
+    if grant.is_disconnected:
+        raise VoxbentoError(reconnect)
+
+    base_url = get_voxbento_base_url(event)
+    if not base_url:
+        raise VoxbentoError(_("The VoxBento Base URL is not configured."))
+
+    try:
+        access_token = get_valid_access_token(grant.id)
+        resp = requests.get(
+            f"{base_url.rstrip('/')}/api/v1/events/{event.slug}",
+            headers={"Authorization": f"Bearer {access_token}"},
+            timeout=5.0,
+            allow_redirects=False,
+        )
+    except (VoxbentoReauthorizationRequired, ObjectDoesNotExist) as e:
+        # ObjectDoesNotExist: the grant was deleted while the test was running.
+        raise VoxbentoError(reconnect) from e
+    except requests.RequestException as e:
+        logger.warning("VoxBento connection test failed for event %s: %s", event.id, e)
+        raise VoxbentoError(unavailable) from e
+
+    if 200 <= resp.status_code < 300:
+        return
+
+    logger.warning("VoxBento connection test returned %s for event %s", resp.status_code, event.id)
+    if resp.status_code == 401:
+        # Only flag the token that was rejected, so a reconnect that just saved a new one is kept.
+        # The token is encrypted, so compare it in Python while holding the row lock.
+        with transaction.atomic():
+            current = type(grant).objects.select_for_update().filter(id=grant.id).first()
+            if current and current.access_token == access_token:
+                current.needs_reauth = True
+                current.save(update_fields=["needs_reauth"])
+        raise VoxbentoError(reconnect)
+    if resp.status_code == 403:
+        raise VoxbentoError(_("The connected VoxBento account doesn't have access to this event."))
+    if resp.status_code == 404:
+        raise VoxbentoError(_("This event was not found on VoxBento. If you just connected, try again in a moment."))
+    raise VoxbentoError(unavailable)
 
 
 def create_voxbento_event(event: Event) -> None:
