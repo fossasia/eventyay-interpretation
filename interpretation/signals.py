@@ -90,8 +90,15 @@ def _raise_appropriate_exception(msg: str, event_id: int = None):
     raise ValidationError({"module_config": [short_msg]})
 
 
+_WEBHOOK_MANAGED_FIELDS = frozenset({"status", "backend_session_id", "backend_config"})
+
+
 @receiver(post_save, sender=RoomInterpretation, dispatch_uid="interpretation_room_interp_post_save")
-def room_interpretation_post_save(sender, instance, created, **kwargs):
+def room_interpretation_post_save(sender, instance, created, update_fields=None, **kwargs):
+    # Webhook handlers only write these fields; syncing back would call
+    # VoxBento while it is still waiting on our webhook response.
+    if update_fields and update_fields <= _WEBHOOK_MANAGED_FIELDS:
+        return
     if PLUGIN_MODULE not in instance.room.event.get_plugins():
         return
     if not is_interpretation_enabled(instance.room.event):
