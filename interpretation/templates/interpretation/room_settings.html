@@ -6,9 +6,8 @@
 {% block custom_header %}
     <link rel="stylesheet" type="text/css" href="{% static 'interpretation/dashboard.css' %}" />
 {{ block.super }}
-<script>if (window.self !== window.top) { document.documentElement.classList.add('embedded-view'); }</script>
-<link rel="stylesheet" href="{% static 'interpretation/css/embedded.css' %}?v=20261207_mobile_fix">
-<script src="{% static 'interpretation/js/embedded.js' %}?v=20261207_mobile_fix"></script>
+<link rel="stylesheet" href="{% static 'interpretation/css/embedded.css' %}">
+<script src="{% static 'interpretation/js/embedded.js' %}"></script>
 {% endblock %}
 
 {% block content %}

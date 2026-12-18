@@ -5,9 +5,8 @@
 
 {% block custom_header %}
 {{ block.super }}
-<script>if (window.self !== window.top) { document.documentElement.classList.add('embedded-view'); }</script>
-<link rel="stylesheet" href="{% static 'interpretation/css/embedded.css' %}?v=20261207_mobile_fix">
-<script src="{% static 'interpretation/js/embedded.js' %}?v=20261207_mobile_fix"></script>
+<link rel="stylesheet" href="{% static 'interpretation/css/embedded.css' %}">
+<script src="{% static 'interpretation/js/embedded.js' %}"></script>
 {% endblock %}
 
 {% block content %}
@@ -156,7 +155,7 @@
                     {% endif %}
                     {% endif %}
                 {% else %}
-                    <span class="interpretation-service-badge badge-connected"><i class="fa fa-check"></i> {% trans "Active" %}</span>
+                    <p class="text-muted">{% trans "No event sign-in required for this interpreter." %}</p>
                 {% endif %}
             </section>
         {% empty %}
