@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import pytest
 from django.urls import reverse
+from eventyay.base.models import Event, Organizer
 
 from interpretation import views_webhooks
 from interpretation.models import RoomInterpretation, VoxbentoOAuthGrant
@@ -32,11 +33,12 @@ def interpretation(connected_room):
 
 
 def _post_webhook(client, event, room, event_type, **data):
+    event_slug = data.pop("voxbento_event_slug", event.slug)
     body = json.dumps(
         {
             "event_type": event_type,
-            "event_slug": event.slug,
-            "data": {"booth_id": f"{event.slug}-{room.pk}-en", **data},
+            "event_slug": event_slug,
+            "data": {"booth_id": f"{event_slug}-{room.pk}-en", **data},
         }
     )
     timestamp = int(time.time())
@@ -89,6 +91,38 @@ def test_interpreter_joined_returns_ok(client, event, connected_room, interpreta
     interpretation.refresh_from_db()
     assert response.status_code == 200
     assert interpretation.backend_config["active_interpreters"][0]["participant_id"] == "p1"
+
+
+def test_webhook_resolves_persisted_unique_slug(client, event, connected_room, grant):
+    voxbento_slug = "other-organizer-same-event-123"
+    grant.voxbento_event_slug = voxbento_slug
+    grant.save(update_fields=["voxbento_event_slug"])
+
+    response = _post_webhook(
+        client,
+        event,
+        connected_room,
+        "booth.transcription.started",
+        voxbento_event_slug=voxbento_slug,
+        session_id="sess-unique",
+    )
+
+    assert response.status_code == 200
+
+
+def test_legacy_webhook_slug_is_rejected_when_ambiguous(client, event, connected_room, grant):
+    other_event = Event.objects.create(
+        organizer=Organizer.objects.create(name="Other organizer", slug="other"),
+        slug=event.slug,
+        name="Same local slug",
+        date_from=event.date_from,
+        currency="USD",
+    )
+    VoxbentoOAuthGrant.objects.create(event=other_event, webhook_secret_key=WEBHOOK_SECRET)
+
+    response = _post_webhook(client, event, connected_room, "booth.transcription.started")
+
+    assert response.status_code == 404
 
 
 def test_webhook_views_import_notify_from_a_module_that_defines_it():

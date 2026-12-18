@@ -39,6 +39,7 @@ def callback(client, state, **params):
 
 
 def test_duplicate_slugs_resolve_session_event(organizer_client, event, attempt, django_capture_on_commit_callbacks):
+    voxbento_slug = organizer_client.session[f"voxbento_oauth_state:{attempt}"]["voxbento_event_slug"]
     other = Event.objects.create(
         organizer=Organizer.objects.create(name="Other", slug="other"),
         slug=event.slug,
@@ -61,8 +62,11 @@ def test_duplicate_slugs_resolve_session_event(organizer_client, event, attempt,
         response = callback(organizer_client, attempt, code="code")
     assert response.status_code == 200
     assert response.context["success"] is True
-    assert exchange.call_args.kwargs["data"]["event"] == event.slug
-    assert VoxbentoOAuthGrant.objects.get(event=event).access_token == "access-token"
+    assert exchange.call_args.kwargs["data"]["event"] == voxbento_slug
+    assert voxbento_slug != event.slug
+    grant = VoxbentoOAuthGrant.objects.get(event=event)
+    assert grant.access_token == "access-token"
+    assert grant.voxbento_event_slug == voxbento_slug
     assert not VoxbentoOAuthGrant.objects.filter(event=other).exists()
     sync.assert_called_once_with(event.pk)
     with patch("interpretation.views_oauth.requests.post") as exchange:
@@ -75,7 +79,7 @@ def test_wrong_event_code_rejection_preserves_existing_grant(organizer_client, e
 
     def exchange(url, *, data, timeout):
         # Model VoxBento's rejection of a code issued for another event.
-        assert data["event"] == event.slug
+        assert data["event"] == organizer_client.session[f"voxbento_oauth_state:{attempt}"]["voxbento_event_slug"]
         response = Mock()
         response.raise_for_status.side_effect = requests.HTTPError("Code was issued for another event")
         return response
@@ -90,6 +94,38 @@ def test_wrong_event_code_rejection_preserves_existing_grant(organizer_client, e
     grant.refresh_from_db()
     assert grant.access_token == "existing-token"
     sync.assert_not_called()
+
+
+def test_legacy_grant_keeps_event_slug_on_reconnect(organizer_client, event, django_capture_on_commit_callbacks):
+    settings = GlobalSettingsObject().settings
+    settings.set("voxbento_client_id", "test-client")
+    settings.set("voxbento_client_secret", "test-secret")
+    settings.set("voxbento_base_url", "https://voxbento.example.com")
+    grant = VoxbentoOAuthGrant.objects.create(event=event, access_token="old-access-token")
+    response = organizer_client.get(
+        reverse(
+            "plugins:interpretation:oauth_connect",
+            kwargs={"organizer": event.organizer.slug, "event": event.slug},
+        )
+    )
+    state = parse_qs(urlparse(response["Location"]).query)["state"][0]
+    attempt = organizer_client.session[f"voxbento_oauth_state:{state}"]
+    assert attempt["voxbento_event_slug"] == event.slug
+
+    token_response = Mock()
+    token_response.json.return_value = {"access_token": "new-access-token"}
+    with (
+        patch("interpretation.views_oauth.requests.post", return_value=token_response) as exchange,
+        patch("interpretation.views_oauth._get_cache_lock", return_value=nullcontext()),
+        patch("interpretation.views_oauth.sync_voxbento_connection.delay"),
+        django_capture_on_commit_callbacks(execute=True),
+    ):
+        response = callback(organizer_client, state, code="code")
+
+    assert response.context["success"] is True
+    assert exchange.call_args.kwargs["data"]["event"] == event.slug
+    grant.refresh_from_db()
+    assert grant.voxbento_event_slug == event.slug
 
 
 @pytest.mark.parametrize("invalid", ["expired", "legacy", "mismatch", "unknown", "permission"])

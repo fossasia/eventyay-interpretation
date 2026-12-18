@@ -62,10 +62,20 @@ class VoxbentoWebhookReceiverView(View):
             logger.error("Webhook payload missing event_slug. Event identification failed.")
             return JsonResponse({"detail": "Missing event_slug in payload"}, status=400)
 
-        try:
-            grant = VoxbentoOAuthGrant.objects.get(event__slug=event_slug)
-        except VoxbentoOAuthGrant.DoesNotExist:
-            return JsonResponse({"detail": "Event not found or not connected to VoxBento"}, status=404)
+        matching_grants = list(VoxbentoOAuthGrant.objects.filter(voxbento_event_slug=event_slug)[:2])
+        if len(matching_grants) == 1:
+            grant = matching_grants[0]
+        else:
+            legacy_grants = list(
+                VoxbentoOAuthGrant.objects.filter(
+                    voxbento_event_slug="",
+                    event__slug=event_slug,
+                )[:2]
+            )
+            if len(legacy_grants) == 1:
+                grant = legacy_grants[0]
+            else:
+                return JsonResponse({"detail": "Event not found or not connected to VoxBento"}, status=404)
 
         if not grant.webhook_secret_key:
             return JsonResponse({"detail": "Webhook secret key not found"}, status=401)

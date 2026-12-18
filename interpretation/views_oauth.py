@@ -21,6 +21,7 @@ from eventyay.base.models import Event
 from eventyay.base.settings import GlobalSettingsObject
 from eventyay.control.permissions import EventPermissionRequiredMixin
 
+from .backends.voxbento_api import generate_voxbento_event_slug, get_voxbento_event_slug
 from .backends.voxbento_credentials import get_voxbento_base_url
 from .backends.voxbento_oauth import _get_cache_lock
 from .models import VoxbentoOAuthGrant
@@ -90,9 +91,12 @@ class VoxbentoOAuthConnectView(EventPermissionRequiredMixin, View):
         verifier, challenge = generate_pkce()
 
         state = f"{event.slug}::{secrets.token_urlsafe(16)}"
+        grant = getattr(event, "voxbento_oauth_grant", None)
+        voxbento_event_slug = get_voxbento_event_slug(event) if grant else generate_voxbento_event_slug()
         request.session[f"voxbento_oauth_state:{state}"] = {
             "state": state,
             "event_id": event.pk,
+            "voxbento_event_slug": voxbento_event_slug,
             "code_verifier": verifier,
             "timestamp": time.time(),
         }
@@ -109,7 +113,7 @@ class VoxbentoOAuthConnectView(EventPermissionRequiredMixin, View):
             "scope": scope_str,
             "code_challenge": challenge,
             "code_challenge_method": "S256",
-            "event": event.slug,
+            "event": voxbento_event_slug,
             "state": state,
             "login_hint": request.user.email
             if (request.user and request.user.is_authenticated and request.user.email)
@@ -202,6 +206,12 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
             messages.error(request, msg)
             return self._popup_response(dashboard_url, success=False, error_message=msg)
 
+        voxbento_event_slug = session_data.get("voxbento_event_slug")
+        if not voxbento_event_slug:
+            msg = _("OAuth authorization failed: Missing VoxBento event slug.")
+            messages.error(request, msg)
+            return self._popup_response(dashboard_url, success=False, error_message=msg)
+
         client_id = GlobalSettingsObject().settings.get("voxbento_client_id", "")
         client_secret = GlobalSettingsObject().settings.get("voxbento_client_secret", "")
         redirect_uri = self.request.build_absolute_uri(reverse("plugins:interpretation:oauth_callback"))
@@ -232,7 +242,7 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
                     "code": code,
                     "redirect_uri": redirect_uri,
                     "code_verifier": code_verifier,
-                    "event": event.slug,
+                    "event": voxbento_event_slug,
                 },
                 timeout=(3.0, 5.0),
             )
@@ -243,6 +253,7 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
             expires_at = timezone.now() + timedelta(seconds=expires_in)
 
             defaults = {
+                "voxbento_event_slug": voxbento_event_slug,
                 "access_token": data.get("access_token", ""),
                 "refresh_token": data.get("refresh_token", ""),
                 "scopes": data.get("scope", ""),

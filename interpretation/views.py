@@ -10,6 +10,7 @@ from django.views import View
 from eventyay.control.permissions import EventPermissionRequiredMixin
 
 from .backends import get_backend, list_available_interpreters
+from .backends.voxbento_api import get_voxbento_event_slug
 from .backends.voxbento_oauth import VoxbentoTemporarilyUnavailable
 from .dashboard_stats import build_overview_context
 from .forms import (
@@ -600,15 +601,19 @@ class InterpretationRoomSettings(
 
             vox_room_url = None
             if selected == "voxbento" and voxbento_base_url:
+                voxbento_event_slug = get_voxbento_event_slug(event)
                 if interpretation and interpretation.backend_session_id:
                     room_ref = interpretation.backend_session_id
                     vox_room_url = (
-                        f"{voxbento_base_url.rstrip('/')}/workspace/events/by-slug/{event.slug}/rooms/{room_ref}/?by=id"
+                        f"{voxbento_base_url.rstrip('/')}/workspace/events/by-slug/{voxbento_event_slug}/rooms/{room_ref}/?by=id"
                     )
                 else:
                     room_ref = room.pk
                     base = voxbento_base_url.rstrip("/")
-                    vox_room_url = f"{base}/workspace/events/by-slug/{event.slug}/rooms/by-eventyay/{room_ref}/"
+                    vox_room_url = (
+                        f"{base}/workspace/events/by-slug/{voxbento_event_slug}/"
+                        f"rooms/by-eventyay/{room_ref}/"
+                    )
 
             rooms.append(
                 {

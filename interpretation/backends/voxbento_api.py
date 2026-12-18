@@ -1,7 +1,10 @@
+from __future__ import annotations
+
 import logging
 import os
 import socket
 from urllib.parse import urljoin, urlparse
+from uuid import uuid4
 
 import requests
 from django.conf import settings
@@ -14,12 +17,16 @@ logger = logging.getLogger(__name__)
 
 
 def get_voxbento_event_slug(event: Event) -> str:
-    """Return a unique VoxBento slug scoped to the organizer and event."""
-    organizer = getattr(event, "organizer", None)
-    org_part = getattr(organizer, "slug", None) or getattr(organizer, "id", None)
-    if org_part:
-        return f"{org_part}-{event.slug}-{event.id}"
-    return f"{event.slug}-{event.id}"
+    """Return the persisted VoxBento slug, or the legacy event slug for existing grants."""
+    grant = getattr(event, "voxbento_oauth_grant", None)
+    if grant and getattr(grant, "voxbento_event_slug", ""):
+        return grant.voxbento_event_slug
+    return event.slug
+
+
+def generate_voxbento_event_slug() -> str:
+    """Generate a unique VoxBento slug for a new event connection."""
+    return f"eventyay-{uuid4().hex}"
 
 
 def get_webhook_target_url() -> str:
@@ -188,14 +195,6 @@ def create_voxbento_event(event: Event) -> None:
     }
 
     resp = requests.post(api_url, headers=headers, json=payload, timeout=5.0)
-
-    if resp.status_code == 409:
-        # Event already exists (idempotent success)
-        logger.info("VoxBento event %s already exists.", voxbento_slug)
-        grant.event_provisioned = True
-        grant.event_provisioning_failed = False
-        grant.save(update_fields=["event_provisioned", "event_provisioning_failed"])
-        return
 
     try:
         resp.raise_for_status()
