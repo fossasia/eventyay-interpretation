@@ -40,7 +40,9 @@ def test_event_slug_conflict_is_not_treated_as_success(event):
     response.raise_for_status.side_effect = requests.HTTPError("Slug conflict")
 
     with (
-        patch("interpretation.backends.voxbento_api.get_voxbento_base_url", return_value="https://voxbento.example.com"),
+        patch(
+            "interpretation.backends.voxbento_api.get_voxbento_base_url", return_value="https://voxbento.example.com"
+        ),
         patch("interpretation.backends.voxbento_api.get_valid_access_token", return_value="access-token"),
         patch("interpretation.backends.voxbento_api.requests.post", return_value=response),
         pytest.raises(requests.HTTPError, match="Slug conflict"),

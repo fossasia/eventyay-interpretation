@@ -602,18 +602,14 @@ class InterpretationRoomSettings(
             vox_room_url = None
             if selected == "voxbento" and voxbento_base_url:
                 voxbento_event_slug = get_voxbento_event_slug(event)
+                voxbento_workspace_url = f"{voxbento_base_url.rstrip('/')}/workspace"
+                voxbento_event_url = f"{voxbento_workspace_url}/events/by-slug/{voxbento_event_slug}"
                 if interpretation and interpretation.backend_session_id:
                     room_ref = interpretation.backend_session_id
-                    vox_room_url = (
-                        f"{voxbento_base_url.rstrip('/')}/workspace/events/by-slug/{voxbento_event_slug}/rooms/{room_ref}/?by=id"
-                    )
+                    vox_room_url = f"{voxbento_event_url}/rooms/{room_ref}/?by=id"
                 else:
                     room_ref = room.pk
-                    base = voxbento_base_url.rstrip("/")
-                    vox_room_url = (
-                        f"{base}/workspace/events/by-slug/{voxbento_event_slug}/"
-                        f"rooms/by-eventyay/{room_ref}/"
-                    )
+                    vox_room_url = f"{voxbento_event_url}/rooms/by-eventyay/{room_ref}/"
 
             rooms.append(
                 {
