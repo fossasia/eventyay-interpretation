@@ -289,7 +289,9 @@ def _do_sync_single_room_to_voxbento(
             if langs_being_removed:
                 # A language with an active session is being deleted — block the save.
                 logger.error("VoxBento refused to sync room %s due to active session. Aborting.", room_id)
-                detail = response_data.get("detail", "Cannot remove language while it has an active session running.")
+                detail = _sanitize_reason(
+                    response_data.get("detail", "Cannot remove language while it has an active session running.")
+                )
                 _mark_room_sync_failed(room.id, detail)
                 raise ActiveSessionConflict(detail)
             else:

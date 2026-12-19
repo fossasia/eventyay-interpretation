@@ -87,6 +87,8 @@ class VoxbentoBackend(InterpreterBackend):
             return len(interpretation.target_languages) if interpretation.target_languages else 1
         except ActiveSessionConflict as e:
             raise Exception(str(e)) from e
+        except VoxbentoTemporarilyUnavailable:
+            raise
         except Exception as e:
             raise Exception(str(e)) from e
 
