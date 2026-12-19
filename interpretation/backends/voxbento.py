@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import logging
 
-from django.utils.translation import gettext_lazy as _
+from django.templatetags.static import static
+from django.utils.translation import gettext, gettext_lazy as _
 
 from ..models import RoomInterpretation
 from .base import InterpreterBackend
 from .voxbento_credentials import (
+    VoxbentoError,
     clear_voxbento_credentials,
+    get_voxbento_base_url,
     is_voxbento_configured,
     voxbento_server_host,
 )
@@ -20,6 +23,37 @@ class VoxbentoBackend(InterpreterBackend):
     label = _("VoxBento Console")
     uses_event_credentials = True
     room_credential_keys = frozenset()
+
+    def logo_url(self) -> str:
+        return static("interpretation/img/voxbento-room.svg")
+
+    def badge(self) -> str:
+        return self.id
+
+    def can_sync_room(self, event=None) -> bool:
+        if event is None:
+            return True
+        grant = getattr(event, "voxbento_oauth_grant", None)
+        if not grant or grant.event_provisioning_failed or grant.is_disconnected or grant.needs_reauth:
+            return False
+        return True
+
+    def connection_base_url(self, event) -> str:
+        try:
+            return get_voxbento_base_url(event)
+        except VoxbentoError:
+            return ""
+
+    def external_link(self, event, room, interpretation, base_url: str = "") -> tuple[str, str]:
+        if not base_url or interpretation is None or interpretation.interpreter != self.id:
+            return "", ""
+        base = base_url.rstrip("/")
+        if interpretation.backend_session_id:
+            room_ref = interpretation.backend_session_id
+            url = f"{base}/workspace/events/by-slug/{event.slug}/rooms/{room_ref}/?by=id"
+        else:
+            url = f"{base}/workspace/events/by-slug/{event.slug}/rooms/by-eventyay/{room.pk}/"
+        return url, str(gettext("Open VoxBento"))
 
     def is_configured(self, event) -> bool:
         if self.is_disconnected(event):
