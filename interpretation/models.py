@@ -162,8 +162,29 @@ class VoxbentoOAuthGrant(LoggedModel):
     webhook_subscription_failed = models.BooleanField(default=False)
     event_provisioned = models.BooleanField(default=False)
     event_provisioning_failed = models.BooleanField(default=False)
-    room_sync_failed = models.BooleanField(default=False)
 
     class Meta:
         verbose_name = _("VoxBento OAuth Grant")
         verbose_name_plural = _("VoxBento OAuth Grants")
+
+
+class RoomSyncStatus(models.Model):
+    """Whether the last VoxBento sync of one room failed, and why.
+
+    Only rows for rooms that failed are kept: a room's own successful sync deletes its row.
+    """
+
+    room = models.OneToOneField(
+        "base.Room",
+        on_delete=models.CASCADE,
+        related_name="voxbento_sync_status",
+    )
+    reason = models.CharField(max_length=255, blank=True)
+    updated = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = _("Room sync status")
+        verbose_name_plural = _("Room sync statuses")
+
+    def __str__(self):
+        return f"RoomSyncStatus(room={self.room_id}, reason={self.reason!r})"
