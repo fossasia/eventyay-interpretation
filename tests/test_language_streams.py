@@ -1,5 +1,7 @@
 """Tests for plugin-owned attendee language streams."""
 
+from __future__ import annotations
+
 import pytest
 from django.core.exceptions import ValidationError
 
@@ -40,6 +42,10 @@ def test_normalize_audio_source_whep_url():
         "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?autoplay=1",
         "https://youtube.com/shorts/dQw4w9WgXcQ",
         "https://www.youtube.com/live/dQw4w9WgXcQ?si=abc",
+        "https://gaming.youtube.com/watch?v=dQw4w9WgXcQ",
+        "//www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "//youtu.be/dQw4w9WgXcQ",
+        "HTTPS://WWW.YOUTUBE.COM/watch?v=dQw4w9WgXcQ",
     ],
 )
 def test_normalize_audio_source_youtube_urls(url):
@@ -60,6 +66,28 @@ def test_normalize_audio_source_youtube_urls(url):
 def test_normalize_audio_source_keeps_non_youtube_urls(url):
     assert normalize_audio_source(url) == url
     assert is_whep_or_url_source(url) is True
+
+
+def test_normalize_youtube_video_id_prefers_path_id_over_query_v():
+    url = "https://www.youtube.com/embed/dQw4w9WgXcQ?v=M7lc1UVf-VE"
+    assert normalize_youtube_video_id(url) == "dQw4w9WgXcQ"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "ftp://youtube.com/watch?v=dQw4w9WgXcQ",
+        "javascript://youtube.com/watch?v=dQw4w9WgXcQ",
+    ],
+)
+def test_normalize_audio_source_rejects_non_http_youtube_urls(url):
+    assert normalize_youtube_video_id(url) is None
+    assert normalize_audio_source(url) is None
+
+
+def test_normalize_youtube_video_id_ignores_oversized_urls():
+    url = "https://www.youtube.com/watch?" + "x=1&" * 1000 + "v=dQw4w9WgXcQ"
+    assert normalize_youtube_video_id(url) is None
 
 
 def test_normalize_youtube_video_id_rejects_invalid_values():

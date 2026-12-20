@@ -7,7 +7,7 @@ Mirrors eventyay/webapp/video/src/lib/validators.js and the legacy
 from __future__ import annotations
 
 import re
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 from django.core.exceptions import ValidationError
 from django.utils.translation import gettext_lazy as _
@@ -17,11 +17,31 @@ MAX_LANGUAGE_STREAMS = 20
 
 _YOUTUBE_ID_RE = re.compile(r"[0-9A-Za-z_-]{11}")
 _YOUTUBE_PATH_ID_RE = re.compile(r"/(?:embed|shorts|live|v)/([0-9A-Za-z_-]{11})(?:/|$)")
-_YOUTUBE_HOSTS = frozenset({"youtube.com", "m.youtube.com", "music.youtube.com", "youtube-nocookie.com", "youtu.be"})
+_YOUTUBE_HOSTS = frozenset(
+    {
+        "youtube.com",
+        "m.youtube.com",
+        "music.youtube.com",
+        "gaming.youtube.com",
+        "youtube-nocookie.com",
+        "youtu.be",
+    }
+)
+# Longer values are not parsed as YouTube URLs; this bounds the work per stored source.
+MAX_YOUTUBE_URL_LENGTH = 2048
+
+
+def _first_query_value(query: str, name: str) -> str:
+    """Return the first value of ``name`` in a query string without parsing every field."""
+    prefix = f"{name}="
+    for field in query.split("&"):
+        if field.startswith(prefix):
+            return field[len(prefix) :]
+    return ""
 
 
 def normalize_youtube_video_id(value: str) -> str | None:
-    """Return the video ID from a bare ID or a YouTube URL, else ``None``.
+    """Return the video ID from a bare ID or an http(s) YouTube URL, else ``None``.
 
     Only YouTube hosts are searched, so a WHEP or HLS URL such as
     ``https://cdn.example.org/live/mainstage01/index.m3u8`` is not mistaken for a video ID.
@@ -31,10 +51,18 @@ def normalize_youtube_video_id(value: str) -> str | None:
         return None
     if _YOUTUBE_ID_RE.fullmatch(raw):
         return raw
+    if len(raw) > MAX_YOUTUBE_URL_LENGTH:
+        return None
+    if raw.startswith("//"):
+        raw = f"https:{raw}"
+    elif "://" not in raw:
+        raw = f"https://{raw}"
     try:
-        parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+        parsed = urlparse(raw)
         host = (parsed.hostname or "").lower()
     except ValueError:
+        return None
+    if parsed.scheme.lower() not in {"http", "https"}:
         return None
     host = host.removeprefix("www.")
     if host not in _YOUTUBE_HOSTS:
@@ -42,11 +70,12 @@ def normalize_youtube_video_id(value: str) -> str | None:
     if host == "youtu.be":
         first_segment = parsed.path.strip("/").split("/")[0]
         return first_segment if _YOUTUBE_ID_RE.fullmatch(first_segment) else None
-    video_id = parse_qs(parsed.query).get("v", [""])[0]
-    if _YOUTUBE_ID_RE.fullmatch(video_id):
-        return video_id
+    # An embed/shorts/live/v path names the video; a stray ``v`` query parameter does not override it.
     match = _YOUTUBE_PATH_ID_RE.match(parsed.path)
-    return match.group(1) if match else None
+    if match:
+        return match.group(1)
+    video_id = _first_query_value(parsed.query, "v")
+    return video_id if _YOUTUBE_ID_RE.fullmatch(video_id) else None
 
 
 def normalize_audio_source(audio_source: str) -> str | None:
