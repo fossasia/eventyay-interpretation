@@ -1,7 +1,10 @@
+from __future__ import annotations
+
 import logging
 import os
 import socket
 from urllib.parse import urljoin, urlparse
+from uuid import uuid4
 
 import requests
 from django.conf import settings
@@ -11,6 +14,19 @@ from .voxbento_credentials import get_voxbento_base_url
 from .voxbento_oauth import VoxbentoReauthorizationRequired, get_valid_access_token
 
 logger = logging.getLogger(__name__)
+
+
+def get_voxbento_event_slug(event: Event) -> str:
+    """Return the persisted VoxBento slug, or the legacy event slug for existing grants."""
+    grant = getattr(event, "voxbento_oauth_grant", None)
+    if grant and getattr(grant, "voxbento_event_slug", ""):
+        return grant.voxbento_event_slug
+    return event.slug
+
+
+def generate_voxbento_event_slug() -> str:
+    """Generate a unique VoxBento slug for a new event connection."""
+    return f"eventyay-{uuid4().hex}"
 
 
 def get_webhook_target_url() -> str:
@@ -81,7 +97,11 @@ def subscribe_to_voxbento_webhooks(event: Event, force: bool = False) -> None:
         target_url = get_webhook_target_url()
         payload = {
             "target_url": target_url,
-            "event_types": ["booth.transcription.started", "booth.transcription.stopped", "booth.interpreter.joined"],
+            "event_types": [
+                "booth.transcription.started",
+                "booth.transcription.stopped",
+                "booth.interpreter.joined",
+            ],
         }
 
         resp = requests.post(api_url, headers=headers, json=payload, timeout=5.0)
@@ -95,7 +115,10 @@ def subscribe_to_voxbento_webhooks(event: Event, force: bool = False) -> None:
 
         if resp.status_code == 409:
             # Conflict / State drift
-            logger.error("VoxBento returned 409 Conflict for webhooks on event %s. State drift detected.", event.id)
+            logger.error(
+                "VoxBento returned 409 Conflict for webhooks on event %s. State drift detected.",
+                event.id,
+            )
             grant.webhook_subscription_failed = True
             grant.save(update_fields=["webhook_subscription_failed"])
             return
@@ -164,21 +187,14 @@ def create_voxbento_event(event: Event) -> None:
                 if u.email:
                     organizer_emails.add(u.email.lower().strip())
 
+    voxbento_slug = get_voxbento_event_slug(event)
     payload = {
-        "slug": event.slug,
+        "slug": voxbento_slug,
         "name": str(event.name),
         "organizer_emails": list(organizer_emails),
     }
 
     resp = requests.post(api_url, headers=headers, json=payload, timeout=5.0)
-
-    if resp.status_code == 409:
-        # Event already exists (idempotent success)
-        logger.info("VoxBento event %s already exists.", event.slug)
-        grant.event_provisioned = True
-        grant.event_provisioning_failed = False
-        grant.save(update_fields=["event_provisioned", "event_provisioning_failed"])
-        return
 
     try:
         resp.raise_for_status()
@@ -206,7 +222,8 @@ def delete_voxbento_event(event: Event) -> None:
     if not base_url:
         return
 
-    api_url = f"{base_url.rstrip('/')}/api/v1/events/{event.slug}"
+    voxbento_slug = get_voxbento_event_slug(event)
+    api_url = f"{base_url.rstrip('/')}/api/v1/events/{voxbento_slug}"
     access_token = get_valid_access_token(grant.id)
     if not access_token:
         raise ValueError("Cannot delete event: Requires an active OAuth connection.")
@@ -241,7 +258,8 @@ def sync_voxbento_room(event: Event, room_id: int, payload: dict) -> dict:
     if not base_url:
         return {}
 
-    api_url = f"{base_url.rstrip('/')}/api/v1/events/{event.slug}/rooms/{room_id}"
+    voxbento_slug = get_voxbento_event_slug(event)
+    api_url = f"{base_url.rstrip('/')}/api/v1/events/{voxbento_slug}/rooms/{room_id}"
     access_token = get_valid_access_token(grant.id)
     if not access_token:
         return {}
@@ -288,7 +306,8 @@ def sync_voxbento_api_keys(event: Event) -> None:
     if not base_url:
         return
 
-    api_url = f"{base_url.rstrip('/')}/api/v1/events/{event.slug}/api_keys"
+    voxbento_slug = get_voxbento_event_slug(event)
+    api_url = f"{base_url.rstrip('/')}/api/v1/events/{voxbento_slug}/api_keys"
     try:
         access_token = get_valid_access_token(grant.id)
         if not access_token:
@@ -344,7 +363,8 @@ def delete_voxbento_room(event: Event, room_id: int) -> None:
     if not base_url:
         return
 
-    api_url = f"{base_url.rstrip('/')}/api/v1/events/{event.slug}/rooms/{room_id}"
+    voxbento_slug = get_voxbento_event_slug(event)
+    api_url = f"{base_url.rstrip('/')}/api/v1/events/{voxbento_slug}/rooms/{room_id}"
     access_token = get_valid_access_token(grant.id)
     if not access_token:
         return
@@ -371,7 +391,8 @@ def get_voxbento_room_langs(event: Event, room_id: int) -> set[str]:
         if not base_url:
             return set()
 
-        api_url = f"{base_url.rstrip('/')}/api/v1/events/{event.slug}/rooms/{room_id}/booths"
+        voxbento_slug = get_voxbento_event_slug(event)
+        api_url = f"{base_url.rstrip('/')}/api/v1/events/{voxbento_slug}/rooms/{room_id}/booths"
         access_token = get_valid_access_token(grant.id)
         if not access_token:
             return set()

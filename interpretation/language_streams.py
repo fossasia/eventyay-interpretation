@@ -12,6 +12,8 @@ from urllib.parse import urlparse
 from django.core.exceptions import ValidationError
 from django.utils.translation import gettext_lazy as _
 
+from .backends.voxbento_api import get_voxbento_event_slug
+
 ORIGINAL_LANGUAGE = "Original"
 MAX_LANGUAGE_STREAMS = 20
 
@@ -165,15 +167,17 @@ def attendee_language_streams(stored_streams: list | None, event=None, room=None
                 elif interp.backend_session_id and interp.backend_session_id.isdigit():
                     v_room_id = interp.backend_session_id
 
+            voxbento_event_slug = get_voxbento_event_slug(event)
+
             for entry in normalized:
                 if entry["language"] == ORIGINAL_LANGUAGE:
-                    booth_id = f"{event.slug}-{v_room_id}-floor"
+                    booth_id = f"{voxbento_event_slug}-{v_room_id}-floor"
                     entry["caption_ws_url"] = f"{ws_base}/ws/captions/{booth_id}"
                 else:
                     lang_code = language_code_for_name(entry["language"])
                     if lang_code:
                         entry["language_code"] = lang_code
-                        booth_id = f"{event.slug}-{v_room_id}-{lang_code}"
+                        booth_id = f"{voxbento_event_slug}-{v_room_id}-{lang_code}"
                         entry["caption_ws_url"] = f"{ws_base}/ws/captions/{booth_id}"
 
     return normalized

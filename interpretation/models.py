@@ -139,6 +139,7 @@ class VoxbentoOAuthGrant(LoggedModel):
         on_delete=models.CASCADE,
         related_name="voxbento_oauth_grant",
     )
+    voxbento_event_slug = models.CharField(max_length=255, blank=True)
     access_token = EncryptedTextField(null=True, blank=True)
     refresh_token = EncryptedTextField(null=True, blank=True)
     scopes = models.CharField(max_length=255, blank=True)

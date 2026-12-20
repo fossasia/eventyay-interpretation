@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import base64
 import hashlib
 import logging
@@ -21,6 +23,7 @@ from eventyay.base.models import Event
 from eventyay.base.settings import GlobalSettingsObject
 from eventyay.control.permissions import EventPermissionRequiredMixin
 
+from .backends.voxbento_api import generate_voxbento_event_slug, get_voxbento_event_slug
 from .backends.voxbento_credentials import get_voxbento_base_url
 from .backends.voxbento_oauth import _get_cache_lock
 from .models import VoxbentoOAuthGrant
@@ -34,6 +37,21 @@ def generate_pkce():
     verifier = base64.urlsafe_b64encode(os.urandom(64)).decode("utf-8").rstrip("=")
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("utf-8")).digest()).decode("utf-8").rstrip("=")
     return verifier, challenge
+
+
+def _revoke_access_token(access_token, base_url, client_id, client_secret):
+    if not access_token:
+        return
+
+    try:
+        response = requests.post(
+            f"{base_url.rstrip('/')}/oauth/revoke",
+            data={"token": access_token, "client_id": client_id, "client_secret": client_secret},
+            timeout=(3.0, 5.0),
+        )
+        response.raise_for_status()
+    except requests.RequestException as e:
+        logger.warning("Failed to revoke unused VoxBento OAuth token: %s", e)
 
 
 class VoxbentoOAuthConnectView(EventPermissionRequiredMixin, View):
@@ -90,9 +108,12 @@ class VoxbentoOAuthConnectView(EventPermissionRequiredMixin, View):
         verifier, challenge = generate_pkce()
 
         state = f"{event.slug}::{secrets.token_urlsafe(16)}"
+        grant = getattr(event, "voxbento_oauth_grant", None)
+        voxbento_event_slug = get_voxbento_event_slug(event) if grant else generate_voxbento_event_slug()
         request.session[f"voxbento_oauth_state:{state}"] = {
             "state": state,
             "event_id": event.pk,
+            "voxbento_event_slug": voxbento_event_slug,
             "code_verifier": verifier,
             "timestamp": time.time(),
         }
@@ -109,7 +130,7 @@ class VoxbentoOAuthConnectView(EventPermissionRequiredMixin, View):
             "scope": scope_str,
             "code_challenge": challenge,
             "code_challenge_method": "S256",
-            "event": event.slug,
+            "event": voxbento_event_slug,
             "state": state,
             "login_hint": request.user.email
             if (request.user and request.user.is_authenticated and request.user.email)
@@ -202,6 +223,18 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
             messages.error(request, msg)
             return self._popup_response(dashboard_url, success=False, error_message=msg)
 
+        voxbento_event_slug = session_data.get("voxbento_event_slug")
+        if not voxbento_event_slug:
+            msg = _("OAuth authorization failed: Missing VoxBento event slug.")
+            messages.error(request, msg)
+            return self._popup_response(dashboard_url, success=False, error_message=msg)
+
+        existing_grant = VoxbentoOAuthGrant.objects.filter(event=event).only("voxbento_event_slug").first()
+        if existing_grant and (existing_grant.voxbento_event_slug or event.slug) != voxbento_event_slug:
+            msg = _("A VoxBento connection was established after this authorization started. Please connect again.")
+            messages.error(request, msg)
+            return self._popup_response(dashboard_url, success=False, error_message=msg)
+
         client_id = GlobalSettingsObject().settings.get("voxbento_client_id", "")
         client_secret = GlobalSettingsObject().settings.get("voxbento_client_secret", "")
         redirect_uri = self.request.build_absolute_uri(reverse("plugins:interpretation:oauth_callback"))
@@ -221,6 +254,8 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
 
         old_access_token = None
         old_webhook_id = None
+        grant_saved = False
+        unpersisted_access_token = None
 
         try:
             resp = requests.post(
@@ -232,17 +267,19 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
                     "code": code,
                     "redirect_uri": redirect_uri,
                     "code_verifier": code_verifier,
-                    "event": event.slug,
+                    "event": voxbento_event_slug,
                 },
                 timeout=(3.0, 5.0),
             )
             resp.raise_for_status()
             data = resp.json()
+            unpersisted_access_token = data.get("access_token")
 
             expires_in = data.get("expires_in", 3600)
             expires_at = timezone.now() + timedelta(seconds=expires_in)
 
             defaults = {
+                "voxbento_event_slug": voxbento_event_slug,
                 "access_token": data.get("access_token", ""),
                 "refresh_token": data.get("refresh_token", ""),
                 "scopes": data.get("scope", ""),
@@ -254,32 +291,55 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
             }
 
             try:
-                existing_grant = VoxbentoOAuthGrant.objects.filter(event=event).first()
-                lock_key = (
-                    f"voxbento:refresh:{existing_grant.id}" if existing_grant else f"voxbento:refresh:new:{event.id}"
-                )
+                binding_conflict = False
+                lock_key = f"voxbento:oauth:event:{event.id}"
                 try:
                     with _get_cache_lock(lock_key, timeout=10, blocking_timeout=12):
                         with transaction.atomic():
+                            Event.objects.select_for_update().only("pk").get(pk=event.pk)
                             existing_grant = VoxbentoOAuthGrant.objects.select_for_update().filter(event=event).first()
-                            old_access_token = existing_grant.access_token if existing_grant else None
-                            old_webhook_id = existing_grant.webhook_subscription_id if existing_grant else None
-                            grant, created = VoxbentoOAuthGrant.objects.update_or_create(
-                                event=event,
-                                defaults=defaults,
+                            established_slug = (
+                                existing_grant.voxbento_event_slug or event.slug if existing_grant else None
                             )
+                            if established_slug and established_slug != voxbento_event_slug:
+                                binding_conflict = True
+                            else:
+                                old_access_token = existing_grant.access_token if existing_grant else None
+                                old_webhook_id = existing_grant.webhook_subscription_id if existing_grant else None
+                                VoxbentoOAuthGrant.objects.update_or_create(
+                                    event=event,
+                                    defaults=defaults,
+                                )
+                        grant_saved = not binding_conflict
                 except redis.exceptions.LockError:
-                    msg = _("The integration is currently syncing. Please try again.")
-                    messages.error(request, msg)
-                    return self._popup_response(dashboard_url, success=False, error_message=msg)
+                    if not grant_saved and not binding_conflict:
+                        _revoke_access_token(unpersisted_access_token, voxbento_base, client_id, client_secret)
+                        msg = _("The integration is currently syncing. Please try again.")
+                        messages.error(request, msg)
+                        return self._popup_response(dashboard_url, success=False, error_message=msg)
+                    if grant_saved:
+                        logger.warning("OAuth lock expired after saving the VoxBento grant for event %s", event.id)
             except IntegrityError:
+                binding_conflict = False
                 with transaction.atomic():
+                    Event.objects.select_for_update().only("pk").get(pk=event.pk)
                     grant = VoxbentoOAuthGrant.objects.select_for_update().get(event=event)
-                    old_access_token = grant.access_token
-                    old_webhook_id = grant.webhook_subscription_id
-                    for k, v in defaults.items():
-                        setattr(grant, k, v)
-                    grant.save()
+                    established_slug = grant.voxbento_event_slug or event.slug
+                    if established_slug != voxbento_event_slug:
+                        binding_conflict = True
+                    else:
+                        old_access_token = grant.access_token
+                        old_webhook_id = grant.webhook_subscription_id
+                        for k, v in defaults.items():
+                            setattr(grant, k, v)
+                        grant.save()
+                grant_saved = not binding_conflict
+
+            if binding_conflict:
+                _revoke_access_token(unpersisted_access_token, voxbento_base, client_id, client_secret)
+                msg = _("A VoxBento connection was established after this authorization started. Please connect again.")
+                messages.error(request, msg)
+                return self._popup_response(dashboard_url, success=False, error_message=msg)
 
             transaction.on_commit(lambda: sync_voxbento_connection.delay(event.id))
             messages.success(request, _("Successfully connected to VoxBento!"))
@@ -299,6 +359,8 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
                     logger.warning(f"Failed to delete old webhook during reconnect for event {event.slug}: {e}")
 
         except Exception as e:
+            if unpersisted_access_token and not grant_saved:
+                _revoke_access_token(unpersisted_access_token, voxbento_base, client_id, client_secret)
             err_msg = str(e) or e.__class__.__name__
             full_msg = _("Failed to exchange OAuth token: ") + err_msg
             messages.error(request, full_msg)
