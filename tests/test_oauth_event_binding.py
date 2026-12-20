@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+import redis.exceptions
 import requests
 from django.urls import reverse
 from eventyay.base.models import Event, Organizer
@@ -124,7 +125,9 @@ def test_concurrent_oauth_callback_cannot_replace_established_slug(organizer_cli
     token_response = Mock()
     token_response.json.return_value = {"access_token": "stale-access-token"}
 
-    def exchange(*args, **kwargs):
+    def exchange(url, **kwargs):
+        if url.endswith("/oauth/revoke"):
+            return Mock()
         VoxbentoOAuthGrant.objects.create(
             event=event,
             access_token="established-access-token",
@@ -133,7 +136,7 @@ def test_concurrent_oauth_callback_cannot_replace_established_slug(organizer_cli
         return token_response
 
     with (
-        patch("interpretation.views_oauth.requests.post", side_effect=exchange),
+        patch("interpretation.views_oauth.requests.post", side_effect=exchange) as post,
         patch("interpretation.views_oauth._get_cache_lock", return_value=nullcontext()),
         patch("interpretation.views_oauth.sync_voxbento_connection.delay") as sync,
     ):
@@ -143,7 +146,55 @@ def test_concurrent_oauth_callback_cannot_replace_established_slug(organizer_cli
     grant = VoxbentoOAuthGrant.objects.get(event=event)
     assert grant.access_token == "established-access-token"
     assert grant.voxbento_event_slug == "established-voxbento-slug"
+    assert post.call_args_list[-1].args[0].endswith("/oauth/revoke")
+    assert post.call_args_list[-1].kwargs["data"]["token"] == "stale-access-token"
     sync.assert_not_called()
+
+
+def test_saved_grant_is_synchronized_if_cache_lock_expires(
+    organizer_client, event, attempt, django_capture_on_commit_callbacks
+):
+    token_response = Mock()
+    token_response.json.return_value = {"access_token": "access-token"}
+
+    @contextmanager
+    def expired_lock():
+        yield
+        raise redis.exceptions.LockError("lock expired")
+
+    with (
+        patch("interpretation.views_oauth.requests.post", return_value=token_response),
+        patch("interpretation.views_oauth._get_cache_lock", return_value=expired_lock()),
+        patch("interpretation.views_oauth.sync_voxbento_connection.delay") as sync,
+        django_capture_on_commit_callbacks(execute=True),
+    ):
+        response = callback(organizer_client, attempt, code="code")
+
+    assert response.context["success"] is True
+    assert VoxbentoOAuthGrant.objects.get(event=event).access_token == "access-token"
+    sync.assert_called_once_with(event.pk)
+
+
+def test_unpersisted_oauth_token_is_revoked_when_lock_cannot_be_acquired(organizer_client, event, attempt):
+    token_response = Mock()
+    token_response.json.return_value = {"access_token": "unpersisted-token"}
+
+    @contextmanager
+    def unavailable_lock():
+        raise redis.exceptions.LockError("lock unavailable")
+        yield
+
+    with (
+        patch("interpretation.views_oauth.requests.post", side_effect=[token_response, Mock()]) as post,
+        patch("interpretation.views_oauth._get_cache_lock", return_value=unavailable_lock()),
+    ):
+        response = callback(organizer_client, attempt, code="code")
+
+    assert response.context["success"] is False
+    assert not VoxbentoOAuthGrant.objects.filter(event=event).exists()
+    assert post.call_count == 2
+    assert post.call_args_list[-1].args[0].endswith("/oauth/revoke")
+    assert post.call_args_list[-1].kwargs["data"]["token"] == "unpersisted-token"
 
 
 def test_legacy_grant_keeps_event_slug_on_reconnect(organizer_client, event, django_capture_on_commit_callbacks):
