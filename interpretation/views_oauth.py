@@ -212,6 +212,12 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
             messages.error(request, msg)
             return self._popup_response(dashboard_url, success=False, error_message=msg)
 
+        existing_grant = VoxbentoOAuthGrant.objects.filter(event=event).only("voxbento_event_slug").first()
+        if existing_grant and (existing_grant.voxbento_event_slug or event.slug) != voxbento_event_slug:
+            msg = _("A VoxBento connection was established after this authorization started. Please connect again.")
+            messages.error(request, msg)
+            return self._popup_response(dashboard_url, success=False, error_message=msg)
+
         client_id = GlobalSettingsObject().settings.get("voxbento_client_id", "")
         client_secret = GlobalSettingsObject().settings.get("voxbento_client_secret", "")
         redirect_uri = self.request.build_absolute_uri(reverse("plugins:interpretation:oauth_callback"))
@@ -265,14 +271,21 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
             }
 
             try:
-                existing_grant = VoxbentoOAuthGrant.objects.filter(event=event).first()
-                lock_key = (
-                    f"voxbento:refresh:{existing_grant.id}" if existing_grant else f"voxbento:refresh:new:{event.id}"
-                )
+                lock_key = f"voxbento:oauth:event:{event.id}"
                 try:
                     with _get_cache_lock(lock_key, timeout=10, blocking_timeout=12):
                         with transaction.atomic():
                             existing_grant = VoxbentoOAuthGrant.objects.select_for_update().filter(event=event).first()
+                            established_slug = (
+                                existing_grant.voxbento_event_slug or event.slug if existing_grant else None
+                            )
+                            if established_slug and established_slug != voxbento_event_slug:
+                                msg = _(
+                                    "A VoxBento connection was established after this authorization started. "
+                                    "Please connect again."
+                                )
+                                messages.error(request, msg)
+                                return self._popup_response(dashboard_url, success=False, error_message=msg)
                             old_access_token = existing_grant.access_token if existing_grant else None
                             old_webhook_id = existing_grant.webhook_subscription_id if existing_grant else None
                             grant, created = VoxbentoOAuthGrant.objects.update_or_create(
@@ -286,6 +299,14 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
             except IntegrityError:
                 with transaction.atomic():
                     grant = VoxbentoOAuthGrant.objects.select_for_update().get(event=event)
+                    established_slug = grant.voxbento_event_slug or event.slug
+                    if established_slug != voxbento_event_slug:
+                        msg = _(
+                            "A VoxBento connection was established after this authorization started. "
+                            "Please connect again."
+                        )
+                        messages.error(request, msg)
+                        return self._popup_response(dashboard_url, success=False, error_message=msg)
                     old_access_token = grant.access_token
                     old_webhook_id = grant.webhook_subscription_id
                     for k, v in defaults.items():

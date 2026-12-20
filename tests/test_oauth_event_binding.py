@@ -75,7 +75,11 @@ def test_duplicate_slugs_resolve_session_event(organizer_client, event, attempt,
 
 
 def test_wrong_event_code_rejection_preserves_existing_grant(organizer_client, event, attempt):
-    grant = VoxbentoOAuthGrant.objects.create(event=event, access_token="existing-token")
+    grant = VoxbentoOAuthGrant.objects.create(
+        event=event,
+        access_token="existing-token",
+        voxbento_event_slug=organizer_client.session[f"voxbento_oauth_state:{attempt}"]["voxbento_event_slug"],
+    )
 
     def exchange(url, *, data, timeout):
         # Model VoxBento's rejection of a code issued for another event.
@@ -93,6 +97,50 @@ def test_wrong_event_code_rejection_preserves_existing_grant(organizer_client, e
     post.assert_called_once()
     grant.refresh_from_db()
     assert grant.access_token == "existing-token"
+    sync.assert_not_called()
+
+
+def test_stale_oauth_attempt_cannot_replace_established_slug(organizer_client, event, attempt):
+    grant = VoxbentoOAuthGrant.objects.create(
+        event=event,
+        access_token="existing-token",
+        voxbento_event_slug="established-voxbento-slug",
+    )
+
+    with patch("interpretation.views_oauth.requests.post") as exchange:
+        response = callback(organizer_client, attempt, code="stale-code")
+
+    assert response.context["success"] is False
+    assert "established after this authorization started" in response.context["error_message"]
+    exchange.assert_not_called()
+    grant.refresh_from_db()
+    assert grant.access_token == "existing-token"
+    assert grant.voxbento_event_slug == "established-voxbento-slug"
+
+
+def test_concurrent_oauth_callback_cannot_replace_established_slug(organizer_client, event, attempt):
+    token_response = Mock()
+    token_response.json.return_value = {"access_token": "stale-access-token"}
+
+    def exchange(*args, **kwargs):
+        VoxbentoOAuthGrant.objects.create(
+            event=event,
+            access_token="established-access-token",
+            voxbento_event_slug="established-voxbento-slug",
+        )
+        return token_response
+
+    with (
+        patch("interpretation.views_oauth.requests.post", side_effect=exchange),
+        patch("interpretation.views_oauth._get_cache_lock", return_value=nullcontext()),
+        patch("interpretation.views_oauth.sync_voxbento_connection.delay") as sync,
+    ):
+        response = callback(organizer_client, attempt, code="concurrent-code")
+
+    assert response.context["success"] is False
+    grant = VoxbentoOAuthGrant.objects.get(event=event)
+    assert grant.access_token == "established-access-token"
+    assert grant.voxbento_event_slug == "established-voxbento-slug"
     sync.assert_not_called()
 
 

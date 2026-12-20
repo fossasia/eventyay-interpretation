@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import importlib
 from unittest.mock import Mock, patch
 
 import pytest
 import requests
+from django.apps import apps
 
 from interpretation.backends.voxbento_api import (
     create_voxbento_event,
@@ -28,6 +30,18 @@ def test_legacy_grant_uses_its_event_slug(event):
     grant.save(update_fields=["voxbento_event_slug"])
 
     assert get_voxbento_event_slug(event) == "persisted-voxbento-slug"
+    event.slug = "renamed-event"
+    assert get_voxbento_event_slug(event) == "persisted-voxbento-slug"
+
+
+def test_migration_persists_legacy_event_slug(event):
+    grant = VoxbentoOAuthGrant.objects.create(event=event)
+    migration = importlib.import_module("interpretation.migrations.0019_voxbentooauthgrant_voxbento_event_slug")
+
+    migration.populate_legacy_voxbento_slugs(apps, schema_editor=None)
+
+    grant.refresh_from_db()
+    assert grant.voxbento_event_slug == event.slug
 
 
 def test_event_slug_conflict_is_not_treated_as_success(event):
