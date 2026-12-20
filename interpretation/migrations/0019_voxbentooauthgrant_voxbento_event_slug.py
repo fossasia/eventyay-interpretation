@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import django.db.models
 from django.db import migrations
 
@@ -10,7 +12,6 @@ def populate_legacy_voxbento_slugs(apps, schema_editor):
 
 
 class Migration(migrations.Migration):
-
     dependencies = [
         ("interpretation", "0018_roominterpretation_enable_transcription_and_more"),
     ]

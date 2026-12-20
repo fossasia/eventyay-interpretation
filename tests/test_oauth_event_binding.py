@@ -1,5 +1,7 @@
 """OAuth callbacks bind both local identity and token exchange to the initiating event."""
 
+from __future__ import annotations
+
 import time
 from contextlib import nullcontext
 from unittest.mock import Mock, patch

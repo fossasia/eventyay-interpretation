@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import base64
 import hashlib
 import logging
@@ -275,6 +277,7 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
                 try:
                     with _get_cache_lock(lock_key, timeout=10, blocking_timeout=12):
                         with transaction.atomic():
+                            Event.objects.select_for_update().only("pk").get(pk=event.pk)
                             existing_grant = VoxbentoOAuthGrant.objects.select_for_update().filter(event=event).first()
                             established_slug = (
                                 existing_grant.voxbento_event_slug or event.slug if existing_grant else None
@@ -298,6 +301,7 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
                     return self._popup_response(dashboard_url, success=False, error_message=msg)
             except IntegrityError:
                 with transaction.atomic():
+                    Event.objects.select_for_update().only("pk").get(pk=event.pk)
                     grant = VoxbentoOAuthGrant.objects.select_for_update().get(event=event)
                     established_slug = grant.voxbento_event_slug or event.slug
                     if established_slug != voxbento_event_slug:
