@@ -12,6 +12,7 @@ from interpretation.backends.voxbento_credentials import (
     clear_voxbento_credentials,
     get_voxbento_api_key,
     get_voxbento_base_url,
+    get_voxbento_server_url,
     is_voxbento_configured,
     save_voxbento_credentials,
     voxbento_server_host,
@@ -79,3 +80,27 @@ def test_voxbento_backend_sync_booths_reraises_temporarily_unavailable(empty_eve
         pytest.raises(VoxbentoTemporarilyUnavailable),
     ):
         backend.sync_booths(empty_event, DummyInterpretation())
+
+
+@pytest.mark.parametrize(
+    "base_url, in_container, docker_desktop, expected",
+    [
+        ("http://localhost:8001", True, True, "http://host.docker.internal:8001"),
+        ("http://localhost:8001", True, False, "http://localhost:8001"),
+        ("http://localhost:8001", False, True, "http://localhost:8001"),
+        ("https://voxbento.test/base", True, True, "https://voxbento.test/base"),
+    ],
+)
+def test_requests_from_a_container_reach_the_machine(
+    empty_event, monkeypatch, base_url, in_container, docker_desktop, expected
+):
+    def resolve(host):
+        if not docker_desktop:
+            raise OSError
+        return "192.0.2.1"
+
+    credentials = "interpretation.backends.voxbento_credentials."
+    monkeypatch.setattr(credentials + "get_voxbento_base_url", lambda event: base_url)
+    monkeypatch.setattr(credentials + "os.path.exists", lambda path: in_container)
+    monkeypatch.setattr(credentials + "socket.gethostbyname", resolve)
+    assert get_voxbento_server_url(empty_event) == expected

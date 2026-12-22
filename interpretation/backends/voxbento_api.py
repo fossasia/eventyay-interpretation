@@ -9,7 +9,8 @@ import requests
 from django.conf import settings
 from eventyay.base.models import Event
 
-from .voxbento_credentials import get_voxbento_base_url, webhook_used_by_other_event
+# These requests come from the server, not from the browser.
+from .voxbento_credentials import get_voxbento_server_url as get_voxbento_base_url, webhook_used_by_other_event
 from .voxbento_oauth import VoxbentoReauthorizationRequired, get_valid_access_token
 
 logger = logging.getLogger(__name__)

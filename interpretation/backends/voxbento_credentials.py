@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import socket
 from urllib.parse import urlparse
 
 import requests
@@ -7,6 +9,9 @@ from eventyay.base.models import Event
 
 SETTING_VOXBENTO_BASE_URL = "interpretation_voxbento_base_url"
 SETTING_VOXBENTO_API_KEY = "interpretation_voxbento_api_key"
+
+LOCAL_HOSTS = ("localhost", "127.0.0.1")
+DOCKER_HOST = "host.docker.internal"
 
 EVENT_SETTINGS_KEYS = frozenset(
     {
@@ -36,10 +41,27 @@ def get_voxbento_base_url(event: Event) -> str:
         return ""
 
     parsed = urlparse(url)
-    if parsed.scheme != "https" and parsed.hostname not in ("localhost", "127.0.0.1"):
+    if parsed.scheme != "https" and parsed.hostname not in LOCAL_HOSTS:
         raise VoxbentoError("VoxBento Base URL must use HTTPS unless running locally.")
 
     return url
+
+
+def get_voxbento_server_url(event: Event) -> str:
+    """The base URL for requests that eventyay itself sends.
+
+    In a container, localhost is the container. Docker Desktop has a name for the machine it runs on, where a
+    local VoxBento listens.
+    """
+    url = get_voxbento_base_url(event)
+    parsed = urlparse(url)
+    if parsed.hostname not in LOCAL_HOSTS or not os.path.exists("/.dockerenv"):
+        return url
+    try:
+        socket.gethostbyname(DOCKER_HOST)
+    except OSError:
+        return url
+    return parsed._replace(netloc=f"{DOCKER_HOST}:{parsed.port}" if parsed.port else DOCKER_HOST).geturl()
 
 
 def get_voxbento_api_key(event: Event) -> str:
@@ -78,7 +100,7 @@ def webhook_used_by_other_event(grant, subscription_id) -> bool:
 
 def clear_voxbento_credentials(event: Event) -> None:
     try:
-        base_url = get_voxbento_base_url(event)
+        base_url = get_voxbento_server_url(event)
     except VoxbentoError:
         base_url = ""
     for key in EVENT_SETTINGS_KEYS:

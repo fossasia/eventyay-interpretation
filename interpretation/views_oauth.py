@@ -23,7 +23,7 @@ from eventyay.base.models import Event
 from eventyay.base.settings import GlobalSettingsObject
 from eventyay.control.permissions import EventPermissionRequiredMixin
 
-from .backends.voxbento_credentials import get_voxbento_base_url
+from .backends.voxbento_credentials import get_voxbento_base_url, get_voxbento_server_url
 from .backends.voxbento_oauth import _get_cache_lock
 from .models import VoxbentoOAuthGrant
 from .tasks import sync_voxbento_connection
@@ -210,7 +210,7 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
         redirect_uri = redirect_uri.split("?")[0]  # Strip automatically appended ?event= kwargs
 
         try:
-            voxbento_base = get_voxbento_base_url(event)
+            voxbento_base = get_voxbento_server_url(event)
         except Exception as e:
             msg = str(e)
             messages.error(request, msg)
