@@ -7,6 +7,7 @@ from urllib.parse import urljoin, urlparse
 
 import requests
 from django.conf import settings
+from django.db import transaction
 from eventyay.base.models import Event
 
 from .voxbento_credentials import get_voxbento_base_url, webhook_used_by_other_event
@@ -28,6 +29,11 @@ WEBHOOK_EVENT_TYPES = [
 
 class VoxbentoEventGone(Exception):
     """VoxBento has no such event, or this connection may no longer use it."""
+
+    def __init__(self, access_token: str = ""):
+        super().__init__("VoxBento has no such event")
+        # Tells the connection that was asked from one made since. Never shown or logged.
+        self.access_token = access_token
 
 
 class VoxbentoRoomReadUnsupported(Exception):
@@ -287,16 +293,19 @@ def delete_voxbento_event(event: Event) -> None:
     resp.raise_for_status()
 
 
-def get_voxbento_room(event: Event, room_id: int) -> dict | None:
+def get_voxbento_room(event: Event, room_id: int, access_token: str | None = None) -> dict | None:
     """
     Return the room as VoxBento has it now, or None when it doesn't have the room.
 
     Raises VoxbentoEventGone when it doesn't have the event, and VoxbentoRoomReadUnsupported for versions
     without this endpoint.
     """
+    from ..models import VoxbentoOAuthGrant
+
     base_url = get_voxbento_base_url(event)
-    access_token = get_valid_access_token(event.voxbento_oauth_grant.id) if base_url else None
-    if not access_token:
+    if access_token is None and base_url:
+        access_token = get_valid_access_token(event.voxbento_oauth_grant.id)
+    if not access_token or not base_url:
         raise requests.RequestException("Not connected to VoxBento.")
 
     api_url = f"{base_url.rstrip('/')}/api/v1/events/{event.slug}/rooms/{room_id}"
@@ -305,13 +314,16 @@ def get_voxbento_room(event: Event, room_id: int) -> dict | None:
         raise VoxbentoRoomReadUnsupported
     if resp.status_code == 401:
         # Disconnected in VoxBento. Asking again can't help until someone connects again.
-        grant = event.voxbento_oauth_grant
-        grant.needs_reauth = True
-        grant.save(update_fields=["needs_reauth"])
+        with transaction.atomic():
+            grant = VoxbentoOAuthGrant.objects.select_for_update().filter(event=event).first()
+            # Unless the event was connected again while we asked.
+            if grant and grant.access_token == access_token:
+                grant.needs_reauth = True
+                grant.save(update_fields=["needs_reauth"])
         raise VoxbentoReauthorizationRequired("VoxBento rejected the access token")
     if resp.status_code == 404:
         if resp.json().get("detail") == "Event not found":
-            raise VoxbentoEventGone
+            raise VoxbentoEventGone(access_token)
         return None
     resp.raise_for_status()
     return resp.json()

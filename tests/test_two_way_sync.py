@@ -17,6 +17,7 @@ from eventyay.base.models import Room
 from i18nfield.strings import LazyI18nString
 
 from interpretation import room_sync, tasks
+from interpretation.backends.voxbento import VoxbentoBackend
 from interpretation.backends.voxbento_api import create_voxbento_event, subscribe_to_voxbento_webhooks
 from interpretation.models import RoomInterpretation, VoxbentoOAuthGrant
 from interpretation.room_control import update_room_interpretation
@@ -455,3 +456,155 @@ def test_regular_check_skips_past_and_disconnected_events(event, grant):
         VoxbentoOAuthGrant.objects.update(is_disconnected=True)
         check(None)
         delay.assert_not_called()
+
+
+def legacy_room(room, *entries):
+    modules = [{"type": "livestream.native", "config": {"languageUrls": [{"language": "French"}]}}, *entries]
+    room.module_config = modules
+    room.save()
+    room.refresh_from_db()
+    return room
+
+
+def test_the_booth_count_includes_languages_from_voxbento(synced_room, voxbento):
+    in_voxbento(voxbento, synced_room)["target_languages"] = ["es", "fr"]
+    stale = interpretation_of(synced_room)
+    assert VoxbentoBackend().sync_booths(synced_room.event, stale) == 2
+
+
+def test_stream_urls_go_into_the_room_as_it_is_now(event, room, grant, voxbento):
+    event.settings.set(SETTING_USE_PLUGIN_STREAMS, False)
+    legacy_room(room)
+    stale = Room.objects.get(pk=room.pk)
+    chat = {"type": "chat.native", "config": {"volatile": True}}
+    fresh = [{"type": "livestream.native", "config": {"languageUrls": [{"language": "French"}]}}, chat]
+    Room.objects.filter(pk=room.pk).update(module_config=fresh)  # saved by an organizer during the sync
+    room_sync.sync_room(event, stale)
+    room.refresh_from_db()
+    assert room.module_config[1] == chat
+    assert room.module_config[0]["config"]["languageUrls"][0]["youtube_id"] == "https://vb/fr/whep"
+
+
+def test_a_room_deleted_in_voxbento_stays_deleted_with_video_room_languages(event, room, grant, voxbento):
+    event.settings.set(SETTING_USE_PLUGIN_STREAMS, False)
+    legacy_room(room)
+    voxbento.rooms.clear()
+    sync(room)
+    sync(room)
+    assert voxbento.rooms == {}
+
+    room.module_config[0]["config"]["languageUrls"].append({"language": "German"})
+    room.save()
+    assert in_voxbento(voxbento, room)["target_languages"] == ["de", "fr"]
+
+
+def test_a_late_answer_that_the_room_is_gone_keeps_a_newer_change(synced_room, voxbento):
+    voxbento.rooms.clear()
+    real_get = room_sync.get_voxbento_room
+
+    def late_answer(event, room_id, **kwargs):
+        if not late_answer.done:
+            late_answer.done = True
+            # German is added while the answer is on its way.
+            RoomInterpretation.objects.filter(room=synced_room).update(target_languages=["de", "fr"])
+            return None
+        return real_get(event, room_id, **kwargs)
+
+    late_answer.done = False
+    with patch("interpretation.room_sync.get_voxbento_room", late_answer):
+        sync(synced_room)
+    assert in_voxbento(voxbento, synced_room)["target_languages"] == ["de", "fr"]
+    assert interpretation_of(synced_room).room_enabled is True
+
+
+def test_a_deleted_event_is_not_made_again_for_a_room_never_synced(event, room, grant, voxbento):
+    voxbento.event_exists = False
+    with patch("interpretation.backends.voxbento_api.create_voxbento_event") as provision:
+        sync(room)
+    grant.refresh_from_db()
+    assert grant.is_disconnected is True
+    provision.assert_not_called()
+    assert voxbento.puts == []
+
+
+def test_a_sync_that_cannot_finish_is_tried_again(synced_room, voxbento):
+    with patch("interpretation.room_sync._save", return_value=False):
+        assert sync(synced_room) is True
+
+
+def test_an_older_sync_does_not_undo_a_newer_rename(synced_room, voxbento):
+    Room.objects.filter(pk=synced_room.pk).update(name="Alpha")
+    real_put = voxbento.put
+
+    def put(url, json, **kwargs):
+        if not put.done:
+            put.done = True
+            # Another sync renames the room to Beta and finishes before this request arrives.
+            Room.objects.filter(pk=synced_room.pk).update(name="Beta")
+            agreed = interpretation_of(synced_room).voxbento_state["synced"]
+            RoomInterpretation.objects.filter(room=synced_room).update(
+                voxbento_state={"synced": {**agreed, "name": "Beta"}}
+            )
+            in_voxbento(voxbento, synced_room)["name"] = "Beta"
+        return real_put(url, json, **kwargs)
+
+    put.done = False
+    with patch("interpretation.backends.voxbento_api.requests.put", put):
+        sync(synced_room)
+    synced_room.refresh_from_db()
+    assert (str(synced_room.name), in_voxbento(voxbento, synced_room)["name"]) == ("Beta", "Beta")
+
+
+def test_an_older_voxbento_refuses_to_remove_a_live_language(event, room, grant, voxbento):
+    voxbento.can_read_rooms = False
+    voxbento.rooms[str(room.pk)] = {"room_id": 501, "name": "Main Stage", "target_languages": ["fr"]}
+    voxbento.live = {"fr"}
+    RoomInterpretation.objects.bulk_create(
+        [RoomInterpretation(room=room, interpreter="voxbento", room_enabled=True, target_languages=["de"])]
+    )
+    with pytest.raises(ActiveSessionConflict):
+        sync(room)
+
+
+def test_a_repeated_room_webhook_keeps_the_linked_room(event, grant, voxbento):
+    voxbento.unlinked[77] = "Workshop"
+    tasks.add_room_from_voxbento.run(event.pk, 77, "Workshop")
+    room = Room.objects.get(event=event)
+    sync(room)
+    in_voxbento(voxbento, room)["name"] = "Atelier"
+    voxbento.puts.clear()
+    tasks.add_room_from_voxbento.run(event.pk, 77, "Workshop")
+    assert voxbento.puts == []
+
+    voxbento.rooms.clear()
+    tasks.add_room_from_voxbento.run(event.pk, 77, "Workshop")
+    assert Room.objects.filter(pk=room.pk).exists()
+
+
+@pytest.mark.parametrize("restored", [True, False])
+def test_a_late_delete_spares_a_restored_room(synced_room, voxbento, restored):
+    Room.objects.filter(pk=synced_room.pk).update(deleted=not restored)
+    with patch("interpretation.tasks.delete_voxbento_room") as delete:
+        tasks._do_sync_single_room_to_voxbento(synced_room.pk, synced_room.event_id, "delete")
+    assert delete.called is not restored
+
+
+def test_a_room_webhook_prefers_the_room_in_use(client, synced_room, voxbento):
+    Room.objects.filter(pk=synced_room.pk).update(deleted=True)  # deleted here, still linked
+    in_use = Room.objects.create(event=synced_room.event, name="New")
+    RoomInterpretation.objects.bulk_create(
+        [RoomInterpretation(room=in_use, backend_config={"voxbento_room_id": "501"})]
+    )
+    voxbento.later.reset_mock()
+    webhook(client, synced_room.event, "room.updated", room_id=501)
+    voxbento.later.assert_called_once_with(in_use.pk, in_use.event_id, "upsert")
+
+
+def test_an_answer_for_an_old_connection_keeps_the_new_one(synced_room, voxbento, grant):
+    VoxbentoOAuthGrant.objects.filter(pk=grant.pk).update(access_token="new")
+    room_sync.mark_disconnected(synced_room.event, False, access_token="token")
+    voxbento.token_valid = False
+    with pytest.raises(room_sync.VoxbentoReauthorizationRequired):
+        room_sync.get_voxbento_room(synced_room.event, synced_room.pk, access_token="token")
+    grant.refresh_from_db()
+    assert (grant.access_token, grant.is_disconnected, grant.needs_reauth) == ("new", False, False)

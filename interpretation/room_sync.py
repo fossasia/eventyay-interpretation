@@ -20,6 +20,7 @@ from django.db.models import Max
 from eventyay.base.models import Event, Room
 from i18nfield.strings import LazyI18nString
 
+from .backends import voxbento_api
 from .backends.voxbento_api import (
     VoxbentoEventGone,
     VoxbentoRoomReadUnsupported,
@@ -222,7 +223,8 @@ def _save(
     RoomInterpretation.objects.bulk_create([RoomInterpretation(room=room)], ignore_conflicts=True)
     with transaction.atomic():
         row = RoomInterpretation.objects.select_for_update().get(room=room)
-        current = room if being_saved else Room.objects.get(pk=room.pk)
+        # Locked, so that the stream URLs below go into the room as it is now.
+        current = room if being_saved else Room.objects.select_for_update().get(pk=room.pk)
         if local_state(event, current, row, plugin_streams) != local:
             return False
 
@@ -264,24 +266,30 @@ def _save(
                 with paused_sync():
                     current.save(update_fields=["name"])
         if not plugin_streams:
-            _fill_legacy_urls(room, urls)
+            _fill_legacy_urls(current, urls)
         if visible:
             transaction.on_commit(lambda: notify_video_room_config_changed(event))
     return True
 
 
-def forget_room(event: Event, room: Room) -> None:
+def forget_room(event: Event, room: Room, local: dict, saved: dict, plugin_streams: bool, being_saved: bool) -> bool:
     """The room was deleted in VoxBento: switch its interpretation off and keep the room itself.
 
-    It is created there again when an organizer picks languages for it.
+    It is created there again when an organizer picks languages for it. Returns False when the room was changed
+    here or synced in the meantime, because the answer may be older than that change.
     """
     from .room_control import notify_video_room_config_changed
 
     with transaction.atomic():
         row = RoomInterpretation.objects.select_for_update().filter(room=room).first()
         if row is None:
-            return
-        changes = {"voxbento_state": {"removed": True}}
+            return True
+        current = room if being_saved else Room.objects.get(pk=room.pk)
+        if (row.voxbento_state or {}) != saved or local_state(event, current, row, plugin_streams) != local:
+            return False
+        # The video room settings keep their languages. Only a change to them makes the room again.
+        kept = [] if plugin_streams else local["target_languages"]
+        changes = {"voxbento_state": {"removed": True, "languages": kept}}
         if row.interpreter == RoomInterpretation.INTERPRETER_VOXBENTO:
             config = dict(row.backend_config or {})
             config.pop("voxbento_room_id", None)
@@ -296,14 +304,22 @@ def forget_room(event: Event, room: Room) -> None:
         RoomInterpretation.objects.filter(pk=row.pk).update(**changes)
         transaction.on_commit(lambda: notify_video_room_config_changed(event))
     logger.info("Room %s was deleted in VoxBento, so its interpretation is off now.", room.pk)
+    return True
 
 
-def mark_disconnected(event: Event, event_deleted: bool) -> None:
-    """VoxBento ended the connection. Connecting again continues, or starts anew if the event was deleted there."""
+def mark_disconnected(event: Event, event_deleted: bool, access_token: str) -> None:
+    """VoxBento ended the connection. Connecting again continues, or starts anew if the event was deleted there.
+
+    ``access_token`` is the one VoxBento refused. A connection made since then is kept.
+    """
     from .room_control import notify_video_room_config_changed
 
     with transaction.atomic():
-        VoxbentoOAuthGrant.objects.filter(event=event).update(
+        grant = VoxbentoOAuthGrant.objects.select_for_update().filter(event=event).first()
+        if grant is None or grant.access_token != access_token:
+            logger.info("Event %s was connected to VoxBento again while we asked, so it stays connected.", event.pk)
+            return
+        VoxbentoOAuthGrant.objects.filter(pk=grant.pk).update(
             access_token="",
             refresh_token="",
             is_disconnected=True,
@@ -316,15 +332,23 @@ def mark_disconnected(event: Event, event_deleted: bool) -> None:
     logger.info("VoxBento ended the connection of event %s.", event.pk)
 
 
-def is_connection_ended(event: Event) -> bool:
-    """Ask VoxBento, because the event may have been connected again since the webhook was sent."""
+def is_connection_ended(event: Event) -> str | None:
+    """Ask VoxBento, because the event may have been connected again since the webhook was sent.
+
+    Returns the access token that VoxBento refused, or None while the connection works.
+    """
+    grant = VoxbentoOAuthGrant.objects.get(event=event)
     try:
-        get_voxbento_room(event, 0)
+        access_token = voxbento_api.get_valid_access_token(grant.id)
+    except VoxbentoReauthorizationRequired:
+        return grant.access_token  # VoxBento refused to renew it
+    try:
+        get_voxbento_room(event, 0, access_token=access_token or "")
     except (VoxbentoEventGone, VoxbentoReauthorizationRequired):
-        return True
+        return access_token
     except VoxbentoRoomReadUnsupported:
         pass
-    return False
+    return None
 
 
 def forget_synced_state(event: Event) -> None:
@@ -353,66 +377,99 @@ def _read_remote(event: Event, room: Room, local: dict, synced: dict | None) -> 
     return state, data
 
 
-def sync_room(event: Event, room: Room, being_saved: bool = False) -> None:
+def _without_own_echo(remote: dict, sent: dict, synced: dict) -> dict:
+    """VoxBento's room, with what our own outdated request just put there taken as unchanged.
+
+    The request went out before a newer sync finished, so it is not a change made in VoxBento.
+    """
+    remote = dict(remote)
+    for group in (("name",), ("target_languages",), *SETTING_GROUPS):
+        if all(key in sent and remote[key] == sent[key] != synced[key] for key in group):
+            remote.update({key: synced[key] for key in group})
+    return remote
+
+
+def sync_room(event: Event, room: Room, being_saved: bool = False) -> bool:
     """Bring the room to the same state on both sides.
 
     ``being_saved`` is for a room whose new values are not in the database yet.
+    Returns False when the room kept changing here, so that the sync has to be tried again.
     Raises ``ActiveSessionConflict`` when a language can't be removed because its booth is live, and
     ``requests.RequestException`` when VoxBento can't be reached.
     """
     try:
         if not get_voxbento_base_url(event):
-            return
+            return True
     except VoxbentoError as e:
         logger.warning("Rooms of event %s are not synced: %s", event.pk, e)
-        return
+        return True
     plugin_streams = use_plugin_language_streams(event)
+    sent: dict = {}
     for _attempt in range(MAX_TRIES):
         interpretation = RoomInterpretation.objects.filter(room_id=room.pk).first()
         saved = (interpretation.voxbento_state or {}) if interpretation else {}
         synced = saved.get("synced")
         local = local_state(event, room, interpretation, plugin_streams)
-        if saved.get("removed") and not local["target_languages"]:
-            return
+        if saved.get("removed"):
+            kept = set(saved.get("languages") or [])
+            languages = set(local["target_languages"])
+            if languages <= kept:
+                if languages != kept:
+                    # So that adding a language back counts as a request to make the room again.
+                    RoomInterpretation.objects.filter(pk=interpretation.pk).update(
+                        voxbento_state={"removed": True, "languages": sorted(languages)}
+                    )
+                return True
 
         try:
             remote, response = _read_remote(event, room, local, synced)
-        except VoxbentoEventGone:
+        except VoxbentoEventGone as e:
             grant = event.voxbento_oauth_grant
-            if synced and grant.event_provisioned:
-                mark_disconnected(event, event_deleted=True)
-                return
+            if grant.event_provisioned:
+                mark_disconnected(event, event_deleted=True, access_token=e.access_token)
+                return True
             remote, response = None, {}
         else:
             if remote is None and synced:
                 if not set(local["target_languages"]) - set(synced["target_languages"]):
-                    forget_room(event, room)
-                    return
+                    if forget_room(event, room, local, saved, plugin_streams, being_saved):
+                        return True
+                    if not being_saved:
+                        room.refresh_from_db()
+                    continue
                 synced = None
 
         if remote is None:
             merged = dict(local)
         else:
-            merged = merge(local, remote, synced)
+            theirs = _without_own_echo(remote, sent, synced) if synced and sent else remote
+            merged = merge(local, theirs, synced)
             if not plugin_streams:
                 merged["target_languages"] = local["target_languages"]
         changes = _changes(merged, remote)
         if changes:
             response = sync_voxbento_room(event, room.pk, changes)
             if response.get("error") == 409:
-                if remote and set(remote["target_languages"]) - set(merged["target_languages"]):
+                if remote is not None:
+                    live_languages = set(remote["target_languages"])
+                else:
+                    # An older VoxBento, which can't show the room. Its booths tell which languages it has.
+                    live_languages = get_voxbento_room_langs(event, room.pk)
+                if live_languages - set(merged["target_languages"]):
                     raise ActiveSessionConflict(
                         response.get("detail", "Cannot remove language while it has an active session running.")
                     )
                 logger.warning("VoxBento returned 409 for room %s, but no language is being removed.", room.pk)
-                return
+                return True
             if not response:
-                return  # not connected
+                return True  # not connected
+            sent = {key: merged[key] for key in changes}
         if _save(event, room, local, merged, response, plugin_streams, being_saved):
-            return
+            return True
         if not being_saved:
             room.refresh_from_db()
-    logger.warning("Room %s kept changing during the VoxBento sync. The next sync continues.", room.pk)
+    logger.warning("Room %s kept changing during the VoxBento sync. It is synced again later.", room.pk)
+    return False
 
 
 def link_new_room(event: Event, voxbento_room_id: int, name: str) -> Room | None:
@@ -429,15 +486,26 @@ def link_new_room(event: Event, voxbento_room_id: int, name: str) -> Room | None
         room = Room.objects.filter(
             event=event, deleted=False, interpretation__backend_config__voxbento_room_id=str(voxbento_room_id)
         ).first()
+        if room is not None and not room.interpretation.voxbento_state.get("linking"):
+            # Linked and synced already. The webhook's name may be older than the room's, so the sync compares.
+            return room
         if room is None:
             if event.rooms.filter(deleted=False, name__iexact=name).exists():
                 name = f"{name} (VoxBento)"
             last = event.rooms.filter(deleted=False).aggregate(last=Max("sorting_priority"))["last"] or 0
             with paused_sync():
                 room = Room.objects.create(event=event, name=name, is_unscheduled=True, sorting_priority=last + 1)
+            # "linking" marks a room that only this link made. The first sync replaces it.
             RoomInterpretation.objects.bulk_create(
-                [RoomInterpretation(room=room, backend_config={"voxbento_room_id": str(voxbento_room_id)})]
+                [
+                    RoomInterpretation(
+                        room=room,
+                        backend_config={"voxbento_room_id": str(voxbento_room_id)},
+                        voxbento_state={"linking": True},
+                    )
+                ]
             )
+        name = room_name(event, room)
     try:
         sync_voxbento_room(event, room.pk, {"room_id": voxbento_room_id, "name": name})
     except requests.HTTPError as e:

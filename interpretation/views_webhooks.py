@@ -208,7 +208,12 @@ class VoxbentoWebhookReceiverView(View):
         if str(linked_id or "").isdigit():
             room = rooms.filter(pk=linked_id).first()
         else:
-            room = rooms.filter(interpretation__backend_config__voxbento_room_id=str(voxbento_id)).first()
+            # A room deleted here keeps its link. Prefer the one that is in use.
+            room = (
+                rooms.filter(interpretation__backend_config__voxbento_room_id=str(voxbento_id))
+                .order_by("deleted", "pk")
+                .first()
+            )
         if room:
             if not room.deleted:
                 sync_single_room_to_voxbento.delay(room.pk, event.pk, "upsert")

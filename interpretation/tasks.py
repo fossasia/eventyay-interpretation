@@ -151,6 +151,9 @@ def _do_sync_single_room_to_voxbento(room_id: int, event_id: int, action: str, r
             return False
 
         if action == "delete":
+            # A retry may come after the room was restored here. Rows deleted for good are deleted there too.
+            if Room.objects.filter(pk=room_id, deleted=False).exists():
+                return False
             delete_voxbento_room(event, room_id)
             return False
 
@@ -158,7 +161,8 @@ def _do_sync_single_room_to_voxbento(room_id: int, event_id: int, action: str, r
         if room.deleted:
             return False
         try:
-            sync_room(event, room, being_saved=room_being_saved is not None)
+            if not sync_room(event, room, being_saved=room_being_saved is not None):
+                return True
         except ActiveSessionConflict:
             logger.error("VoxBento refused to sync room %s due to active session. Aborting.", room_id)
             grant.room_sync_failed = True
@@ -223,15 +227,20 @@ def disconnect_if_ended(self, event_id: int, event_deleted: bool) -> None:
     if not grant or grant.is_disconnected:
         return
     try:
-        if is_connection_ended(event):
-            mark_disconnected(event, event_deleted)
+        refused_token = is_connection_ended(event)
+        if refused_token is not None:
+            mark_disconnected(event, event_deleted, access_token=refused_token)
     except requests.RequestException as e:
         self.retry(exc=e, countdown=10 * 2**self.request.retries)
 
 
 @shared_task
 def check_voxbento_connection(event_id: int) -> None:
-    """Repair the webhooks and compare all rooms, in case a webhook got lost."""
+    """Repair the webhooks and compare all linked rooms, in case a webhook got lost.
+
+    A room made in VoxBento whose room.created webhook got lost is not found here. VoxBento's room list does not
+    say which of its rooms are linked, so an organizer adds such a room in eventyay.
+    """
     event = Event._base_manager.filter(pk=event_id).first()
     grant = getattr(event, "voxbento_oauth_grant", None)
     if not grant or grant.is_disconnected or grant.needs_reauth or not grant.event_provisioned:
