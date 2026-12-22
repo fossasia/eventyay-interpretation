@@ -1,8 +1,8 @@
 from django.urls import path
-from eventyay.api.urls import room_router
+from eventyay.api.urls import event_router, room_router
 from eventyay.common.urls import OrganizerSlugConverter  # noqa: F401
 
-from .api import RoomInterpretationViewSet
+from .api import EventInterpretationViewSet, RoomInterpretationViewSet
 from .views import (
     InterpretationInterpreters,
     InterpretationOverview,
@@ -15,6 +15,11 @@ room_router.register(
     "interpretation",
     RoomInterpretationViewSet,
     basename="room-interpretation",
+)
+event_router.register(
+    "interpretation",
+    EventInterpretationViewSet,
+    basename="event-interpretation",
 )
 
 

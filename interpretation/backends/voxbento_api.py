@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import logging
 import os
 import socket
@@ -7,7 +9,7 @@ import requests
 from django.conf import settings
 from eventyay.base.models import Event
 
-from .voxbento_credentials import get_voxbento_base_url
+from .voxbento_credentials import get_voxbento_base_url, webhook_used_by_other_event
 from .voxbento_oauth import VoxbentoReauthorizationRequired, get_valid_access_token
 
 logger = logging.getLogger(__name__)
@@ -119,7 +121,11 @@ def subscribe_to_voxbento_webhooks(event: Event, force: bool = False) -> None:
         )
 
         # Delete superseded old subscription if replaced with a different ID
-        if old_subscription_id and str(old_subscription_id) != str(data["id"]):
+        if (
+            old_subscription_id
+            and str(old_subscription_id) != str(data["id"])
+            and not webhook_used_by_other_event(grant, old_subscription_id)
+        ):
             try:
                 delete_url = f"{api_url}/{old_subscription_id}"
                 del_headers = {"Authorization": f"Bearer {access_token}"}
