@@ -92,6 +92,11 @@ class VoxbentoWebhookReceiverView(View):
             "booth.transcription.started": self.handle_transcription_started,
             "booth.transcription.stopped": self.handle_transcription_stopped,
             "booth.interpreter.joined": self.handle_interpreter_joined,
+            "room.created": self.handle_room_changed,
+            "room.updated": self.handle_room_changed,
+            "room.deleted": self.handle_room_changed,
+            "event.deleted": self.handle_event_deleted,
+            "connection.revoked": self.handle_connection_ended,
         }
 
         handler = handlers.get(event_type)
@@ -193,6 +198,37 @@ class VoxbentoWebhookReceiverView(View):
             pass
 
         return None
+
+    def handle_room_changed(self, event, data):
+        """Compare the room with VoxBento. The webhook may be late or repeated, so only take it as a hint."""
+        from .tasks import add_room_from_voxbento, sync_single_room_to_voxbento
+
+        rooms = Room.objects.filter(event=event)
+        linked_id, voxbento_id = data.get("eventyay_room_id"), data.get("room_id")
+        if str(linked_id or "").isdigit():
+            room = rooms.filter(pk=linked_id).first()
+        else:
+            # A room deleted here keeps its link. Prefer the one that is in use.
+            room = (
+                rooms.filter(interpretation__backend_config__voxbento_room_id=str(voxbento_id))
+                .order_by("deleted", "pk")
+                .first()
+            )
+        if room:
+            if not room.deleted:
+                sync_single_room_to_voxbento.delay(room.pk, event.pk, "upsert")
+        elif not linked_id and isinstance(voxbento_id, int):
+            add_room_from_voxbento.delay(event.pk, voxbento_id, str(data.get("name") or ""))
+
+    def handle_connection_ended(self, event, data):
+        from .tasks import disconnect_if_ended
+
+        disconnect_if_ended.delay(event.pk, event_deleted=False)
+
+    def handle_event_deleted(self, event, data):
+        from .tasks import disconnect_if_ended
+
+        disconnect_if_ended.delay(event.pk, event_deleted=True)
 
     def handle_transcription_started(self, event, data):
         room = self._get_room_from_booth_id(event, data.get("booth_id"))
