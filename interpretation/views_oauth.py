@@ -26,6 +26,7 @@ from eventyay.control.permissions import EventPermissionRequiredMixin
 from .backends.voxbento_credentials import get_voxbento_base_url
 from .backends.voxbento_oauth import _get_cache_lock
 from .models import VoxbentoOAuthGrant
+from .settings import use_plugin_streams_after_connect
 from .tasks import sync_voxbento_connection
 
 logger = logging.getLogger(__name__)
@@ -276,6 +277,7 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
                     grant.save()
 
             # Keep the old webhook: VoxBento hands it back for the same URL, and other events may share it.
+            use_plugin_streams_after_connect(event)
             transaction.on_commit(lambda: sync_voxbento_connection.delay(event.id))
             messages.success(request, _("Successfully connected to VoxBento!"))
 
