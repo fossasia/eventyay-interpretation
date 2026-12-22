@@ -14,8 +14,10 @@ from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
 from .backends.registry import get_backend
 from .models import RoomInterpretation
 from .room_control import (
+    clear_room_interpretation_setup,
     get_interpretation,
     plugin_enabled,
+    serialize_event_interpretation_rooms,
     serialize_room_interpretation,
     start_room_session,
     stop_room_session,
@@ -88,6 +90,20 @@ class AttendeeVideoPermission(BasePermission):
 PLUGIN_MODULE = "interpretation"
 
 logger = logging.getLogger(__name__)
+
+
+class EventInterpretationViewSet(PretalxViewSetMixin, viewsets.ViewSet):
+    """Interpretation status for the Video organiser, keyed by core room id."""
+
+    queryset = RoomInterpretation.objects.none()
+    permission_classes = [EventPermission]
+    permission = "can_change_event_settings"
+    endpoint = "event_interpretation"
+
+    def list(self, request, **kwargs):
+        if not plugin_enabled(self.event):
+            raise NotFound("Interpretation is not enabled for this event.")
+        return Response({"rooms": serialize_event_interpretation_rooms(self.event)})
 
 
 class RoomInterpretationViewSet(PretalxViewSetMixin, viewsets.ViewSet):
@@ -182,6 +198,15 @@ class RoomInterpretationViewSet(PretalxViewSetMixin, viewsets.ViewSet):
             return Response({"detail": result.error}, status=400)
         payload = serialize_room_interpretation(room, self.event, result.interpretation)
         return Response(payload)
+
+    @action(detail=False, methods=["post"], url_path="clear")
+    def clear(self, request, room_pk=None, **kwargs):
+        room = self._ensure_room()
+        try:
+            interpretation = clear_room_interpretation_setup(room, self.event)
+        except ValueError as exc:
+            raise ValidationError({"detail": str(exc)}) from exc
+        return Response(serialize_room_interpretation(room, self.event, interpretation))
 
     @action(detail=False, methods=["post"], url_path="stop")
     def stop(self, request, room_pk=None, **kwargs):

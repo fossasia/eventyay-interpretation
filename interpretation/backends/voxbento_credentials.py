@@ -61,6 +61,21 @@ def save_voxbento_credentials(event: Event, base_url: str, api_key: str) -> None
     event.settings.set(SETTING_VOXBENTO_API_KEY, api_key.strip())
 
 
+def webhook_used_by_other_event(grant, subscription_id) -> bool:
+    """
+    Return True if another connected event relies on this VoxBento webhook subscription.
+
+    VoxBento keeps one subscription per target URL, and all events share the same URL.
+    """
+    from ..models import VoxbentoOAuthGrant
+
+    return (
+        VoxbentoOAuthGrant.objects.filter(webhook_subscription_id=str(subscription_id), is_disconnected=False)
+        .exclude(pk=grant.pk)
+        .exists()
+    )
+
+
 def clear_voxbento_credentials(event: Event) -> None:
     try:
         base_url = get_voxbento_base_url(event)
@@ -89,14 +104,16 @@ def clear_voxbento_credentials(event: Event) -> None:
         import redis.exceptions
 
         try:
-            with _get_cache_lock(lock_key, timeout=22, blocking_timeout=24):
+            with _get_cache_lock(lock_key, timeout=22, blocking_timeout=32):
                 grant.refresh_from_db()
 
                 # Best effort revoke and webhook delete
                 if base_url:
                     try:
-                        # Attempt remote webhook deletion
-                        if grant.webhook_subscription_id:
+                        # Attempt remote webhook deletion, unless another event still needs it
+                        if grant.webhook_subscription_id and not webhook_used_by_other_event(
+                            grant, grant.webhook_subscription_id
+                        ):
                             api_url = f"{base_url.rstrip('/')}/api/v1/webhooks"
                             access_token = grant.access_token
                             if access_token:
