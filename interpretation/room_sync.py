@@ -3,8 +3,8 @@
 Both sides can rename a room, add or remove languages and change the caption settings. After each sync the
 values that both sides agree on are saved in ``RoomInterpretation.voxbento_state``. The next sync compares
 both sides with them to see who changed what, takes the change over on the other side and sends only the
-fields that differ. Nothing depends on the order or the number of syncs: a webhook that arrives twice, late
-or as the echo of our own request finds nothing left to do.
+fields that differ. Whether the room is live is only read from VoxBento. Nothing depends on the order or the
+number of syncs: a webhook that arrives twice, late or as the echo of our own request finds nothing left to do.
 """
 
 from __future__ import annotations
@@ -211,7 +211,14 @@ def _fill_legacy_urls(room: Room, urls: dict[str, str]) -> None:
 
 
 def _save(
-    event: Event, room: Room, local: dict, merged: dict, response: dict, plugin_streams: bool, being_saved: bool
+    event: Event,
+    room: Room,
+    local: dict,
+    merged: dict,
+    response: dict,
+    plugin_streams: bool,
+    being_saved: bool,
+    is_live: bool | None,
 ) -> bool:
     """Take over what VoxBento changed and remember the agreed state.
 
@@ -246,9 +253,13 @@ def _save(
         else:
             agreed["target_languages"] = local["target_languages"]
 
+        uses_voxbento = changes.get("interpreter", row.interpreter) == RoomInterpretation.INTERPRETER_VOXBENTO
+        if uses_voxbento and is_live is not None:
+            status = RoomInterpretation.STATUS_RUNNING if is_live else RoomInterpretation.STATUS_IDLE
+            if status != row.status:
+                changes["status"] = status
         visible = bool(changes) or agreed["name"] != local["name"]
         voxbento_room_id = str(response.get("room_id") or "")
-        uses_voxbento = changes.get("interpreter", row.interpreter) == RoomInterpretation.INTERPRETER_VOXBENTO
         if voxbento_room_id and uses_voxbento:
             config = {**(row.backend_config or {}), "voxbento_room_id": voxbento_room_id}
             changes.update({"backend_session_id": voxbento_room_id, "backend_config": config})
@@ -446,6 +457,8 @@ def sync_room(event: Event, room: Room, being_saved: bool = False) -> bool:
             merged = merge(local, theirs, synced)
             if not plugin_streams:
                 merged["target_languages"] = local["target_languages"]
+        # Only the room itself tells whether it is live, not the answer to a change. Older versions don't say it.
+        is_live = response.get("is_live")
         changes = _changes(merged, remote)
         if changes:
             response = sync_voxbento_room(event, room.pk, changes)
@@ -464,7 +477,7 @@ def sync_room(event: Event, room: Room, being_saved: bool = False) -> bool:
             if not response:
                 return True  # not connected
             sent = {key: merged[key] for key in changes}
-        if _save(event, room, local, merged, response, plugin_streams, being_saved):
+        if _save(event, room, local, merged, response, plugin_streams, being_saved, is_live):
             return True
         if not being_saved:
             room.refresh_from_db()
