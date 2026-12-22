@@ -155,14 +155,17 @@ def test_body_that_is_not_valid_utf8_is_rejected(client, event, grant):
     assert response.status_code == 400
 
 
-def test_disconnected_grant_stops_accepting_webhooks(client, event, connected_room, interpretation, grant):
+def test_disconnected_grant_is_acknowledged_without_changing_state(
+    client, event, connected_room, interpretation, grant
+):
     grant.is_disconnected = True
     grant.save(update_fields=["is_disconnected"])
 
     response = _post_webhook(client, event, connected_room, "booth.transcription.started", session_id="sess-1")
 
     interpretation.refresh_from_db()
-    assert response.status_code == 401
+    # 200 keeps VoxBento from disabling a subscription that other events share.
+    assert response.status_code == 200
     assert interpretation.status == RoomInterpretation.STATUS_IDLE
     assert interpretation.backend_session_id == ""
 
@@ -200,9 +203,14 @@ def test_ambiguous_event_slug_is_rejected(client, event, grant):
     body = json.dumps(
         {"event_type": "booth.transcription.started", "event_slug": event.slug, "data": {"booth_id": "x-1-en"}}
     )
+    # The signature selects which of the two grants the delivery belongs to.
     response = _signed_post(client, body)
 
-    assert response.status_code == 400
+    assert response.status_code == 200
+
+    # A delivery signed with neither secret is rejected, not reported as ambiguous.
+    rejected = _signed_post(client, body, signature="0" * 64)
+    assert rejected.status_code == 401
 
 
 def test_unknown_event_slug_answers_like_a_bad_signature(client, event, grant):
@@ -214,3 +222,34 @@ def test_unknown_event_slug_answers_like_a_bad_signature(client, event, grant):
 
     assert unknown_slug.status_code == bad_signature.status_code == 401
     assert unknown_slug.json() == bad_signature.json()
+
+
+def test_connected_grant_without_a_secret_answers_like_a_bad_signature(client, event, connected_room, grant):
+    grant.webhook_secret_key = ""
+    grant.save(update_fields=["webhook_secret_key"])
+    body = json.dumps({"event_type": "booth.transcription.started", "event_slug": event.slug, "data": {}})
+
+    no_secret = _signed_post(client, body, signature="0" * 64)
+    unknown_slug = _signed_post(
+        client,
+        json.dumps({"event_type": "booth.transcription.started", "event_slug": "no-such-event", "data": {}}),
+    )
+
+    assert no_secret.status_code == unknown_slug.status_code == 401
+    assert no_secret.json() == unknown_slug.json()
+
+
+def test_deeply_nested_json_is_rejected(client, event, grant):
+    body = "[" * 200000 + "]" * 200000
+
+    response = _signed_post(client, body)
+
+    assert response.status_code == 400
+
+
+def test_non_string_event_type_is_rejected(client, event, grant):
+    body = json.dumps({"event_type": ["booth.transcription.started"], "event_slug": event.slug, "data": {}})
+
+    response = _signed_post(client, body)
+
+    assert response.status_code == 400
