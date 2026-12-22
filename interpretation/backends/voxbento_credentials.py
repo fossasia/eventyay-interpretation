@@ -61,7 +61,10 @@ def get_voxbento_server_url(event: Event) -> str:
         socket.gethostbyname(DOCKER_HOST)
     except OSError:
         return url
-    return parsed._replace(netloc=f"{DOCKER_HOST}:{parsed.port}" if parsed.port else DOCKER_HOST).geturl()
+    # Only the host changes. Credentials and port stay as written, without parsing the port, which may be invalid.
+    userinfo, at, host_and_port = parsed.netloc.rpartition("@")
+    port = host_and_port[len(parsed.hostname) :]
+    return parsed._replace(netloc=f"{userinfo}{at}{DOCKER_HOST}{port}").geturl()
 
 
 def get_voxbento_api_key(event: Event) -> str:

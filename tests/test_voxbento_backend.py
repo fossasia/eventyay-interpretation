@@ -89,6 +89,9 @@ def test_voxbento_backend_sync_booths_reraises_temporarily_unavailable(empty_eve
         ("http://localhost:8001", True, False, "http://localhost:8001"),
         ("http://localhost:8001", False, True, "http://localhost:8001"),
         ("https://voxbento.test/base", True, True, "https://voxbento.test/base"),
+        ("http://user:secret@localhost:8001/base", True, True, "http://user:secret@host.docker.internal:8001/base"),
+        ("http://localhost/base", True, True, "http://host.docker.internal/base"),
+        ("http://localhost:99999", True, True, "http://host.docker.internal:99999"),
     ],
 )
 def test_requests_from_a_container_reach_the_machine(
@@ -104,3 +107,15 @@ def test_requests_from_a_container_reach_the_machine(
     monkeypatch.setattr(credentials + "os.path.exists", lambda path: in_container)
     monkeypatch.setattr(credentials + "socket.gethostbyname", resolve)
     assert get_voxbento_server_url(empty_event) == expected
+
+
+def test_an_unusable_base_url_is_an_error_answer(empty_event):
+    from interpretation.api import RoomInterpretationViewSet
+    from interpretation.backends.voxbento_credentials import VoxbentoError
+
+    view = RoomInterpretationViewSet()
+    view.event = empty_event
+    with patch(
+        "interpretation.backends.voxbento_credentials.get_voxbento_server_url", side_effect=VoxbentoError("bad")
+    ):
+        assert view._make_voxbento_request("GET", "api/v1/x") == (None, False, {"detail": "bad", "status": 400})

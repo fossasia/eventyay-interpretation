@@ -222,14 +222,17 @@ class RoomInterpretationViewSet(PretalxViewSetMixin, viewsets.ViewSet):
     def _make_voxbento_request(self, method, oauth_path, legacy_path=None, **kwargs):
         import requests
 
-        from .backends.voxbento_credentials import get_voxbento_api_key, get_voxbento_server_url
+        from .backends.voxbento_credentials import VoxbentoError, get_voxbento_api_key, get_voxbento_server_url
         from .backends.voxbento_oauth import (
             VoxbentoReauthorizationRequired,
             VoxbentoTemporarilyUnavailable,
             get_valid_access_token,
         )
 
-        base_url = get_voxbento_server_url(self.event)
+        try:
+            base_url = get_voxbento_server_url(self.event)
+        except VoxbentoError as e:
+            return None, False, {"detail": str(e), "status": 400}
         grant = getattr(self.event, "voxbento_oauth_grant", None)
 
         def get_token():
