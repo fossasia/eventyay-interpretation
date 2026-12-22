@@ -7,7 +7,7 @@ from django.core.cache import cache
 from django.utils import timezone
 
 from ..models import VoxbentoOAuthGrant
-from .voxbento_credentials import get_voxbento_base_url
+from .voxbento_credentials import get_voxbento_server_url
 
 logger = logging.getLogger(__name__)
 
@@ -92,7 +92,7 @@ def get_valid_access_token(grant_id):
             if grant.expires_at and grant.expires_at > timezone.now() + timedelta(seconds=60):
                 return grant.access_token
 
-            base_url = get_voxbento_base_url(grant.event)
+            base_url = get_voxbento_server_url(grant.event)
             if not base_url:
                 raise VoxbentoReauthorizationRequired("VoxBento base URL is not configured")
 

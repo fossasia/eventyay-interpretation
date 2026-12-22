@@ -21,6 +21,24 @@ Development setup
 6. Restart your local eventyay server. You can now use the plugin from this repository for your events by enabling it in
    the 'plugins' tab in the settings.
 
+Connect to VoxBento
+-------------------
+
+An administrator does this once per server:
+
+1. In VoxBento, create an app in the developer dashboard (``/developer``). Its redirect URI is the address of your
+   eventyay followed by ``/interpretation/voxbento/oauth/callback/``.
+2. Add the app's client ID to ``OAUTH_TRUSTED_CLIENT_IDS`` in VoxBento's settings and restart VoxBento.
+3. In eventyay's global settings, enter the VoxBento base URL, the client ID and the client secret.
+
+Then enable the plugin for an event, open its Interpretation page and choose *Connect*. The event's rooms and languages
+are set up in VoxBento by themselves.
+
+To run both on one machine, give VoxBento another port than 8000 and set ``ENVIRONMENT=development`` in its ``.env``. If
+eventyay runs in Docker Desktop, still enter ``http://localhost:<port>`` as the base URL: the browser needs that address,
+and the plugin finds the way out of the container by itself. It sends those requests to ``host.docker.internal``, so a
+local VoxBento served over HTTPS needs a certificate that is trusted in the container and also covers that name.
+
 This plugin has CI set up to enforce a few code style rules. To check locally, you need ruff installed::
 
     pip install ruff
