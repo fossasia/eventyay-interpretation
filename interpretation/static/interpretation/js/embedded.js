@@ -1,6 +1,6 @@
-(function() {
-    // If the page is running inside an iframe, add the 'embedded-view' class
-    // This class is used by embedded.css to hide the global navigation and sidebar
+(function () {
+    // Prefer the blocking inline script in overview.html. This is a fallback
+    // for pages that only load the external file (room settings, interpreters).
     if (window.self !== window.top) {
         document.documentElement.classList.add('embedded-view');
     }
