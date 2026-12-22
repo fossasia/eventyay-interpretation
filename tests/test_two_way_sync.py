@@ -368,6 +368,39 @@ def test_a_room_webhook_only_starts_a_sync(client, synced_room, voxbento):
     voxbento.later.assert_called_once_with(synced_room.pk, synced_room.event_id, "upsert")
 
 
+def test_the_status_follows_voxbento(synced_room, voxbento):
+    for is_live, status in ((True, "running"), (True, "running"), (False, "idle")):
+        in_voxbento(voxbento, synced_room)["is_live"] = is_live
+        sync(synced_room)
+        assert interpretation_of(synced_room).status == status
+
+
+def test_captions_of_one_booth_stopping_keep_the_room_live(client, synced_room, voxbento):
+    in_voxbento(voxbento, synced_room)["is_live"] = True
+    sync(synced_room)
+    booth = f"{synced_room.event.slug}-{in_voxbento(voxbento, synced_room)['room_id']}-fr"
+    voxbento.later.side_effect = lambda *args: sync(synced_room)
+    webhook(client, synced_room.event, "booth.transcription.stopped", booth_id=booth)
+    assert interpretation_of(synced_room).status == "running"
+    assert voxbento.puts == []
+
+
+@pytest.mark.parametrize("event_type", ["booth.live.started", "booth.live.stopped"])
+def test_on_air_webhooks_start_a_sync(client, synced_room, voxbento, event_type):
+    voxbento.later.reset_mock()
+    webhook(client, synced_room.event, event_type, booth_id=f"{synced_room.event.slug}-501-fr")
+    voxbento.later.assert_called_once_with(synced_room.pk, synced_room.event_id, "upsert")
+
+
+def test_a_booth_webhook_never_calls_voxbento_while_it_waits(client, synced_room, voxbento):
+    booth = f"{synced_room.event.slug}-501-fr"
+    voxbento.down = True
+    with patch("interpretation.signals._do_sync_single_room_to_voxbento") as inline:
+        for event_type in ("booth.transcription.started", "booth.interpreter.joined", "booth.transcription.stopped"):
+            assert webhook(client, synced_room.event, event_type, booth_id=booth, session_id="s").status_code == 200
+    inline.assert_not_called()
+
+
 def test_a_room_made_in_voxbento_is_added_once(client, event, grant, voxbento):
     voxbento.unlinked[77] = "Workshop"
     with patch.object(tasks.add_room_from_voxbento, "delay", tasks.add_room_from_voxbento.run):

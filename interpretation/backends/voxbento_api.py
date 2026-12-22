@@ -19,6 +19,8 @@ WEBHOOK_EVENT_TYPES = [
     "booth.transcription.started",
     "booth.transcription.stopped",
     "booth.interpreter.joined",
+    "booth.live.started",
+    "booth.live.stopped",
     "room.created",
     "room.updated",
     "room.deleted",
