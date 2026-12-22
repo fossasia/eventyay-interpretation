@@ -126,3 +126,91 @@ def test_webhook_room_resync_rate_limiting(event):
         room2 = view._get_room_from_booth_id(event, f"{event.slug}-99999-en")
         assert room2 is None
         assert mock_sync.call_count == 1
+
+
+def _signed_post(client, body, signature=None):
+    """POST a raw body with a valid signature unless one is given."""
+    raw = body if isinstance(body, bytes) else body.encode()
+    timestamp = int(time.time())
+    if signature is None:
+        signature = hmac.new(WEBHOOK_SECRET.encode(), f"{timestamp}.".encode() + raw, hashlib.sha256).hexdigest()
+    return client.post(
+        reverse("plugins:interpretation:voxbento_webhook"),
+        data=raw,
+        content_type="application/json",
+        HTTP_X_VOXBENTO_SIGNATURE=f"t={timestamp},v1={signature}",
+    )
+
+
+def test_non_ascii_signature_is_rejected_instead_of_crashing(client, event, grant):
+    body = json.dumps({"event_type": "booth.transcription.started", "event_slug": event.slug, "data": {}})
+    response = _signed_post(client, body, signature="sïgnature")
+
+    assert response.status_code == 401
+
+
+def test_body_that_is_not_valid_utf8_is_rejected(client, event, grant):
+    response = _signed_post(client, b'{"event_slug": "\xff"}')
+
+    assert response.status_code == 400
+
+
+def test_disconnected_grant_stops_accepting_webhooks(client, event, connected_room, interpretation, grant):
+    grant.is_disconnected = True
+    grant.save(update_fields=["is_disconnected"])
+
+    response = _post_webhook(client, event, connected_room, "booth.transcription.started", session_id="sess-1")
+
+    interpretation.refresh_from_db()
+    assert response.status_code == 401
+    assert interpretation.status == RoomInterpretation.STATUS_IDLE
+    assert interpretation.backend_session_id == ""
+
+
+def test_null_data_is_accepted_without_crashing(client, event, grant):
+    body = json.dumps({"event_type": "booth.transcription.started", "event_slug": event.slug, "data": None})
+
+    response = _signed_post(client, body)
+
+    assert response.status_code == 200
+
+
+def test_ambiguous_event_slug_is_rejected(client, event, grant):
+    from datetime import timedelta
+
+    from django.utils import timezone
+    from eventyay.base.models import Event, Organizer
+
+    other_organizer = Organizer.objects.create(name="Other Organizer", slug="otherorg")
+    now = timezone.now()
+    other_event = Event.objects.create(
+        organizer=other_organizer,
+        name="Other Event",
+        slug=event.slug,
+        date_from=now + timedelta(days=30),
+        date_to=now + timedelta(days=32),
+        currency="USD",
+        locale="en",
+        is_public=True,
+        live=True,
+        email="other@example.com",
+    )
+    VoxbentoOAuthGrant.objects.create(event=other_event, webhook_secret_key=WEBHOOK_SECRET)
+
+    body = json.dumps(
+        {"event_type": "booth.transcription.started", "event_slug": event.slug, "data": {"booth_id": "x-1-en"}}
+    )
+    response = _signed_post(client, body)
+
+    assert response.status_code == 400
+
+
+def test_unknown_event_slug_answers_like_a_bad_signature(client, event, grant):
+    body = json.dumps({"event_type": "booth.transcription.started", "event_slug": "no-such-event", "data": {}})
+    unknown_slug = _signed_post(client, body)
+
+    known_body = json.dumps({"event_type": "booth.transcription.started", "event_slug": event.slug, "data": {}})
+    bad_signature = _signed_post(client, known_body, signature="0" * 64)
+
+    assert unknown_slug.status_code == bad_signature.status_code == 401
+    assert unknown_slug.json() == bad_signature.json()

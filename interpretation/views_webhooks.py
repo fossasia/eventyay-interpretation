@@ -39,7 +39,7 @@ class VoxbentoWebhookReceiverView(View):
 
         try:
             payload = json.loads(request.body)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
             return JsonResponse({"detail": "Invalid JSON body"}, status=400)
 
         if not isinstance(payload, dict):
@@ -63,24 +63,34 @@ class VoxbentoWebhookReceiverView(View):
             return JsonResponse({"detail": "Missing event_slug in payload"}, status=400)
 
         try:
-            grant = VoxbentoOAuthGrant.objects.get(event__slug=event_slug)
+            grant = VoxbentoOAuthGrant.objects.get(event__slug=event_slug, is_disconnected=False)
         except VoxbentoOAuthGrant.DoesNotExist:
-            return JsonResponse({"detail": "Event not found or not connected to VoxBento"}, status=404)
+            # A disconnected grant and an unknown slug answer exactly like a bad
+            # signature, so an unauthenticated caller cannot use this endpoint to
+            # find out which events are connected to VoxBento.
+            return JsonResponse({"detail": "Invalid signature"}, status=401)
+        except VoxbentoOAuthGrant.MultipleObjectsReturned:
+            # Event slugs are only unique per organizer.
+            return JsonResponse({"detail": "Ambiguous event slug"}, status=400)
 
         if not grant.webhook_secret_key:
             return JsonResponse({"detail": "Webhook secret key not found"}, status=401)
 
         # Reconstruct the signed payload: {timestamp}.{raw_request_body}
-        signed_payload = f"{timestamp}.{request.body.decode('utf-8')}"
+        signed_payload = f"{timestamp}.".encode() + request.body
 
         secret = grant.webhook_secret_key.encode("utf-8")
-        computed_signature = hmac.new(secret, signed_payload.encode("utf-8"), hashlib.sha256).hexdigest()
+        computed_signature = hmac.new(secret, signed_payload, hashlib.sha256).hexdigest()
 
-        if not hmac.compare_digest(computed_signature, signature_v1):
+        try:
+            provided_signature = signature_v1.encode("ascii")
+        except UnicodeEncodeError:
+            return JsonResponse({"detail": "Invalid signature"}, status=401)
+
+        if not hmac.compare_digest(computed_signature.encode("ascii"), provided_signature):
             return JsonResponse({"detail": "Invalid signature"}, status=401)
 
         event_type = payload.get("event_type")
-        data = payload.get("data", {})
         logger.info("Received valid VoxBento webhook for event %s: %s", event_slug, event_type)
 
         handlers = {
