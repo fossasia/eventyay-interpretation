@@ -12,10 +12,41 @@ from django.db import transaction
 from django.utils.translation import gettext as _
 from eventyay.base.models import Event
 
-from .voxbento_credentials import VoxbentoError, get_voxbento_base_url
+# These requests come from the server, not from the browser.
+from .voxbento_credentials import (
+    VoxbentoError,
+    get_voxbento_server_url as get_voxbento_base_url,
+    webhook_used_by_other_event,
+)
 from .voxbento_oauth import VoxbentoReauthorizationRequired, get_valid_access_token
 
 logger = logging.getLogger(__name__)
+
+WEBHOOK_EVENT_TYPES = [
+    "booth.transcription.started",
+    "booth.transcription.stopped",
+    "booth.interpreter.joined",
+    "booth.live.started",
+    "booth.live.stopped",
+    "room.created",
+    "room.updated",
+    "room.deleted",
+    "event.deleted",
+    "connection.revoked",
+]
+
+
+class VoxbentoEventGone(Exception):
+    """VoxBento has no such event, or this connection may no longer use it."""
+
+    def __init__(self, access_token: str = ""):
+        super().__init__("VoxBento has no such event")
+        # Tells the connection that was asked from one made since. Never shown or logged.
+        self.access_token = access_token
+
+
+class VoxbentoRoomReadUnsupported(Exception):
+    """This VoxBento version can't return a room."""
 
 
 def get_webhook_target_url() -> str:
@@ -38,6 +69,14 @@ def get_webhook_target_url() -> str:
             pass
 
     return urljoin(site_url, "/interpretation/voxbento/webhook/")
+
+
+def _known_event_types(webhooks_url: str, headers: dict) -> list[str]:
+    """The webhooks we use that this VoxBento version can send. It refuses a subscription to any other."""
+    resp = requests.get(f"{webhooks_url}/events", headers=headers, timeout=5.0)
+    resp.raise_for_status()
+    known = set(resp.json())
+    return [event_type for event_type in WEBHOOK_EVENT_TYPES if event_type in known]
 
 
 def subscribe_to_voxbento_webhooks(event: Event, force: bool = False) -> None:
@@ -86,10 +125,14 @@ def subscribe_to_voxbento_webhooks(event: Event, force: bool = False) -> None:
         target_url = get_webhook_target_url()
         payload = {
             "target_url": target_url,
-            "event_types": ["booth.transcription.started", "booth.transcription.stopped", "booth.interpreter.joined"],
+            "event_types": WEBHOOK_EVENT_TYPES,
         }
 
         resp = requests.post(api_url, headers=headers, json=payload, timeout=5.0)
+        if resp.status_code == 400:
+            # An older VoxBento. The regular check finds the changes it can't tell us about.
+            payload["event_types"] = _known_event_types(api_url, headers)
+            resp = requests.post(api_url, headers=headers, json=payload, timeout=5.0)
 
         if resp.status_code == 403:
             # Scope denied by VoxBento
@@ -124,13 +167,35 @@ def subscribe_to_voxbento_webhooks(event: Event, force: bool = False) -> None:
         )
 
         # Delete superseded old subscription if replaced with a different ID
-        if old_subscription_id and str(old_subscription_id) != str(data["id"]):
+        if (
+            old_subscription_id
+            and str(old_subscription_id) != str(data["id"])
+            and not webhook_used_by_other_event(grant, old_subscription_id)
+        ):
             try:
                 delete_url = f"{api_url}/{old_subscription_id}"
                 del_headers = {"Authorization": f"Bearer {access_token}"}
                 requests.delete(delete_url, headers=del_headers, timeout=5.0)
             except Exception as e:
                 logger.warning("Failed to delete superseded VoxBento webhook %s: %s", old_subscription_id, e)
+
+
+def is_webhook_subscription_healthy(event: Event) -> bool:
+    """Whether VoxBento still sends this event's webhooks. It stops after too many failed deliveries."""
+    grant = event.voxbento_oauth_grant
+    access_token = get_valid_access_token(grant.id)
+    base_url = get_voxbento_base_url(event)
+    if not access_token or not base_url:
+        return True  # nothing to repair with
+    url, headers = f"{base_url.rstrip('/')}/api/v1/webhooks", {"Authorization": f"Bearer {access_token}"}
+    resp = requests.get(url, headers=headers, timeout=5.0)
+    resp.raise_for_status()
+    subscription = next((sub for sub in resp.json() if str(sub.get("id")) == str(grant.webhook_subscription_id)), None)
+    return bool(
+        subscription
+        and subscription.get("is_active")
+        and set(_known_event_types(url, headers)) <= set(subscription.get("event_types") or [])
+    )
 
 
 def check_voxbento_oauth_connection(event: Event, grant) -> None:
@@ -243,9 +308,15 @@ def create_voxbento_event(event: Event) -> None:
             grant.save(update_fields=["event_provisioning_failed"])
         raise
 
+    voxbento_event_id = str(resp.json().get("id") or "")
+    if voxbento_event_id != grant.voxbento_event_id:
+        from ..room_sync import forget_synced_state
+
+        forget_synced_state(event)
+        grant.voxbento_event_id = voxbento_event_id
     grant.event_provisioned = True
     grant.event_provisioning_failed = False
-    grant.save(update_fields=["event_provisioned", "event_provisioning_failed"])
+    grant.save(update_fields=["event_provisioned", "event_provisioning_failed", "voxbento_event_id"])
 
 
 def delete_voxbento_event(event: Event) -> None:
@@ -280,6 +351,42 @@ def delete_voxbento_event(event: Event) -> None:
     resp.raise_for_status()
 
 
+def get_voxbento_room(event: Event, room_id: int, access_token: str | None = None) -> dict | None:
+    """
+    Return the room as VoxBento has it now, or None when it doesn't have the room.
+
+    Raises VoxbentoEventGone when it doesn't have the event, and VoxbentoRoomReadUnsupported for versions
+    without this endpoint.
+    """
+    from ..models import VoxbentoOAuthGrant
+
+    base_url = get_voxbento_base_url(event)
+    if access_token is None and base_url:
+        access_token = get_valid_access_token(event.voxbento_oauth_grant.id)
+    if not access_token or not base_url:
+        raise requests.RequestException("Not connected to VoxBento.")
+
+    api_url = f"{base_url.rstrip('/')}/api/v1/events/{event.slug}/rooms/{room_id}"
+    resp = requests.get(api_url, headers={"Authorization": f"Bearer {access_token}"}, timeout=5.0)
+    if resp.status_code == 405:
+        raise VoxbentoRoomReadUnsupported
+    if resp.status_code == 401:
+        # Disconnected in VoxBento. Asking again can't help until someone connects again.
+        with transaction.atomic():
+            grant = VoxbentoOAuthGrant.objects.select_for_update().filter(event=event).first()
+            # Unless the event was connected again while we asked.
+            if grant and grant.access_token == access_token:
+                grant.needs_reauth = True
+                grant.save(update_fields=["needs_reauth"])
+        raise VoxbentoReauthorizationRequired("VoxBento rejected the access token")
+    if resp.status_code == 404:
+        if resp.json().get("detail") == "Event not found":
+            raise VoxbentoEventGone(access_token)
+        return None
+    resp.raise_for_status()
+    return resp.json()
+
+
 def sync_voxbento_room(event: Event, room_id: int, payload: dict) -> dict:
     """
     Upserts the room in VoxBento via PUT /api/v1/events/{event_slug}/rooms/{room_id}
@@ -307,7 +414,7 @@ def sync_voxbento_room(event: Event, room_id: int, payload: dict) -> dict:
 
     resp = requests.put(api_url, headers=headers, json=payload, timeout=5.0)
 
-    if resp.status_code == 404:
+    if resp.status_code == 404 and "room_id" not in payload:
         logger.warning(
             "VoxBento returned 404 Not Found for room sync on event %s. "
             "It may have been deleted. Attempting re-provision.",

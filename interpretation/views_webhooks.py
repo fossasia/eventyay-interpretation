@@ -4,6 +4,7 @@ import json
 import logging
 import time
 
+from django.db import transaction
 from django.http import HttpResponse, JsonResponse
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_exempt
@@ -11,8 +12,16 @@ from django.views.generic import View
 from eventyay.base.models import Room
 
 from .models import VoxbentoOAuthGrant
+from .room_sync import paused_sync
 
 logger = logging.getLogger(__name__)
+
+# Webhook bodies are small JSON events. Reject anything larger before doing any HMAC work.
+MAX_BODY_BYTES = 256 * 1024
+# Event slugs are only unique per organizer. Bound how many secrets one unauthenticated request can make us try.
+MAX_GRANTS_PER_SLUG = 10
+# Used when no grant matches, so an unknown slug costs about as much as a connected one.
+_DUMMY_SECRET = b"voxbento-webhook-dummy-secret"
 
 
 @method_decorator(csrf_exempt, name="dispatch")
@@ -22,6 +31,13 @@ class VoxbentoWebhookReceiverView(View):
     """
 
     def post(self, request, *args, **kwargs):
+        try:
+            declared_length = int(request.META.get("CONTENT_LENGTH") or 0)
+        except ValueError:
+            declared_length = 0
+        if declared_length > MAX_BODY_BYTES:
+            return JsonResponse({"detail": "Request body too large"}, status=413)
+
         signature_header = request.headers.get("X-VoxBento-Signature")
         if not signature_header:
             return JsonResponse({"detail": "Missing X-VoxBento-Signature header"}, status=401)
@@ -39,7 +55,7 @@ class VoxbentoWebhookReceiverView(View):
 
         try:
             payload = json.loads(request.body)
-        except json.JSONDecodeError:
+        except ValueError:  # JSONDecodeError and UnicodeDecodeError
             return JsonResponse({"detail": "Invalid JSON body"}, status=400)
 
         if not isinstance(payload, dict):
@@ -62,38 +78,87 @@ class VoxbentoWebhookReceiverView(View):
             logger.error("Webhook payload missing event_slug. Event identification failed.")
             return JsonResponse({"detail": "Missing event_slug in payload"}, status=400)
 
-        try:
-            grant = VoxbentoOAuthGrant.objects.get(event__slug=event_slug)
-        except VoxbentoOAuthGrant.DoesNotExist:
-            return JsonResponse({"detail": "Event not found or not connected to VoxBento"}, status=404)
-
-        if not grant.webhook_secret_key:
-            return JsonResponse({"detail": "Webhook secret key not found"}, status=401)
-
-        # Reconstruct the signed payload: {timestamp}.{raw_request_body}
-        signed_payload = f"{timestamp}.{request.body.decode('utf-8')}"
-
-        secret = grant.webhook_secret_key.encode("utf-8")
-        computed_signature = hmac.new(secret, signed_payload.encode("utf-8"), hashlib.sha256).hexdigest()
-
-        if not hmac.compare_digest(computed_signature, signature_v1):
+        grant = self._find_verified_grant(event_slug, timestamp, request.body, signature_v1)
+        if grant is None:
+            # Unknown event, missing secret and wrong signature all look the same to the caller.
             return JsonResponse({"detail": "Invalid signature"}, status=401)
 
         event_type = payload.get("event_type")
-        data = payload.get("data", {})
+        if not isinstance(event_type, str):
+            # An unhashable value (list/dict) would raise TypeError in the handler lookup below.
+            return JsonResponse({"detail": "event_type must be a string"}, status=400)
         logger.info("Received valid VoxBento webhook for event %s: %s", event_slug, event_type)
 
         handlers = {
             "booth.transcription.started": self.handle_transcription_started,
             "booth.transcription.stopped": self.handle_transcription_stopped,
             "booth.interpreter.joined": self.handle_interpreter_joined,
+            "room.created": self.handle_room_changed,
+            "room.updated": self.handle_room_changed,
+            "room.deleted": self.handle_room_changed,
+            "event.deleted": self.handle_event_deleted,
+            "connection.revoked": self.handle_connection_ended,
+            "booth.live.started": self.handle_live_changed,
+            "booth.live.stopped": self.handle_live_changed,
         }
 
         handler = handlers.get(event_type)
-        if handler:
-            handler(grant.event, data)
+        # Lock the grant row while the handler runs. A disconnect saves the same row, so it either waits for this
+        # request to finish or has already completed, in which case the check below ignores the webhook.
+        with transaction.atomic():
+            locked = VoxbentoOAuthGrant.objects.select_for_update().select_related("event").filter(pk=grant.pk).first()
+            # A reconnect replaces the secret on the same row, so check it is still the one that signed this request.
+            if locked is None or locked.webhook_secret_key != grant.webhook_secret_key:
+                return JsonResponse({"detail": "Invalid signature"}, status=401)
+            if locked.is_disconnected:
+                # Events share one VoxBento subscription, and VoxBento switches it off after repeated failures,
+                # so accept the delivery without applying it.
+                logger.info("Ignoring VoxBento webhook for disconnected event %s: %s", event_slug, event_type)
+                return HttpResponse("OK", status=200)
+            if handler:
+                handler(locked.event, data)
 
         return HttpResponse("OK", status=200)
+
+    def _find_verified_grant(self, event_slug, timestamp, body, signature):
+        """
+        Return the grant whose webhook secret signed this request, or None. Connected grants are tried first.
+
+        Event slugs are only unique per organizer, so several grants can share one slug;
+        the signature decides which of them the request is for.
+        """
+        # The signed payload is "{timestamp}.{raw_request_body}".
+        signed_prefix = f"{timestamp}.".encode()
+        received = signature.encode("utf-8")
+        grants = (
+            VoxbentoOAuthGrant.objects.filter(event__slug=event_slug)
+            .select_related("event")
+            .order_by("is_disconnected", "pk")[:MAX_GRANTS_PER_SLUG]
+        )
+        grants = list(grants)
+        if len(grants) == MAX_GRANTS_PER_SLUG:
+            logger.warning(
+                "Event slug %s has %s or more grants; only the first %s are checked for webhooks",
+                event_slug,
+                MAX_GRANTS_PER_SLUG,
+                MAX_GRANTS_PER_SLUG,
+            )
+        verified = None
+        checked = 0
+        for grant in grants:
+            if not grant.webhook_secret_key:
+                continue
+            checked += 1
+            secret = grant.webhook_secret_key.encode("utf-8")
+            expected = hmac.new(secret, signed_prefix + body, hashlib.sha256).hexdigest()
+            if verified is None and hmac.compare_digest(expected.encode("ascii"), received):
+                verified = grant
+        if checked == 0:
+            # Do the same work for an unknown slug as for a connected one, so response time does not reveal
+            # which event slugs are connected.
+            expected = hmac.new(_DUMMY_SECRET, signed_prefix + body, hashlib.sha256).hexdigest()
+            hmac.compare_digest(expected.encode("ascii"), received)
+        return verified
 
     def _get_room_from_booth_id(self, event, booth_id):
         if not booth_id:
@@ -137,6 +202,45 @@ class VoxbentoWebhookReceiverView(View):
 
         return None
 
+    def handle_room_changed(self, event, data):
+        """Compare the room with VoxBento. The webhook may be late or repeated, so only take it as a hint."""
+        from .tasks import add_room_from_voxbento, sync_single_room_to_voxbento
+
+        rooms = Room.objects.filter(event=event)
+        linked_id, voxbento_id = data.get("eventyay_room_id"), data.get("room_id")
+        if str(linked_id or "").isdigit():
+            room = rooms.filter(pk=linked_id).first()
+        else:
+            # A room deleted here keeps its link. Prefer the one that is in use.
+            room = (
+                rooms.filter(interpretation__backend_config__voxbento_room_id=str(voxbento_id))
+                .order_by("deleted", "pk")
+                .first()
+            )
+        if room:
+            if not room.deleted:
+                sync_single_room_to_voxbento.delay(room.pk, event.pk, "upsert")
+        elif not linked_id and isinstance(voxbento_id, int):
+            add_room_from_voxbento.delay(event.pk, voxbento_id, str(data.get("name") or ""))
+
+    def handle_live_changed(self, event, data):
+        """Ask VoxBento whether the room is live. Another of its booths may still be, or the webhook may be late."""
+        from .tasks import sync_single_room_to_voxbento
+
+        room = self._get_room_from_booth_id(event, data.get("booth_id"))
+        if room and not room.deleted:
+            sync_single_room_to_voxbento.delay(room.pk, event.pk, "upsert")
+
+    def handle_connection_ended(self, event, data):
+        from .tasks import disconnect_if_ended
+
+        disconnect_if_ended.delay(event.pk, event_deleted=False)
+
+    def handle_event_deleted(self, event, data):
+        from .tasks import disconnect_if_ended
+
+        disconnect_if_ended.delay(event.pk, event_deleted=True)
+
     def handle_transcription_started(self, event, data):
         room = self._get_room_from_booth_id(event, data.get("booth_id"))
         if not room or not hasattr(room, "interpretation"):
@@ -164,11 +268,13 @@ class VoxbentoWebhookReceiverView(View):
                 interp.backend_config = config
                 update_fields.append("backend_config")
 
-            interp.save(update_fields=update_fields)
+            with paused_sync():
+                interp.save(update_fields=update_fields)
 
         from .room_control import notify_video_room_config_changed
 
         notify_video_room_config_changed(event)
+        self.handle_live_changed(event, data)
 
     def handle_transcription_stopped(self, event, data):
         room = self._get_room_from_booth_id(event, data.get("booth_id"))
@@ -217,11 +323,13 @@ class VoxbentoWebhookReceiverView(View):
             if "backend_config" in update_fields:
                 interp.backend_config = config
 
-            interp.save(update_fields=update_fields)
+            with paused_sync():
+                interp.save(update_fields=update_fields)
 
         from .room_control import notify_video_room_config_changed
 
         notify_video_room_config_changed(event)
+        self.handle_live_changed(event, data)
 
     def handle_interpreter_joined(self, event, data):
         room = self._get_room_from_booth_id(event, data.get("booth_id"))
@@ -232,20 +340,17 @@ class VoxbentoWebhookReceiverView(View):
 
         from interpretation.models import RoomInterpretation
 
-        with transaction.atomic():
-            interp = RoomInterpretation.objects.select_for_update().get(id=room.interpretation.id)
-        config = interp.backend_config
-        active = config.get("active_interpreters", [])
-
         participant = {
             "participant_id": data.get("participant_id"),
             "display_name": data.get("display_name"),
             "language": data.get("language"),
         }
-
-        # Avoid exact duplicates
-        if participant not in active:
-            active.append(participant)
-            config["active_interpreters"] = active
-            interp.backend_config = config
-            interp.save(update_fields=["backend_config"])
+        with transaction.atomic():
+            interp = RoomInterpretation.objects.select_for_update().get(id=room.interpretation.id)
+            config = dict(interp.backend_config or {})
+            active = config.get("active_interpreters", [])
+            # Avoid exact duplicates
+            if participant not in active:
+                interp.backend_config = {**config, "active_interpreters": [*active, participant]}
+                with paused_sync():
+                    interp.save(update_fields=["backend_config"])
