@@ -205,6 +205,30 @@ def test_start_stream_session_requires_stream_url():
         start_stream_session(RecordingClient(), "")
 
 
+@pytest.mark.parametrize("stream_url", ["   ", "\t\n"])
+def test_start_stream_session_rejects_whitespace_only_stream_url(stream_url):
+    client = RecordingClient()
+    with pytest.raises(ValueError):
+        start_stream_session(client, stream_url)
+    assert client.calls == []
+
+
+def test_start_stream_session_keeps_the_configure_error_when_the_rollback_fails():
+    class BrokenRollbackClient(RecordingClient):
+        def configure(self, tenant_id, **kwargs):
+            raise RuntimeError("configure failed")
+
+        def stop_session(self, tenant_id):
+            self.calls.append(("stop_session", tenant_id))
+            raise RuntimeError("stop failed")
+
+    client = BrokenRollbackClient()
+    with pytest.raises(RuntimeError, match="configure failed"):
+        start_stream_session(client, "https://www.youtube.com/watch?v=abc")
+    assert client.calls[0] == ("create_session", SUSI_SESSION_SOURCE)
+    assert ("stop_session", "tenant-1") in client.calls
+
+
 def test_start_stream_session_rolls_back_on_configure_failure():
     from interpretation.susi import SusiError
 
