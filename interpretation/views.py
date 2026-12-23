@@ -220,11 +220,7 @@ class InterpretationOverview(
 
         if request.POST.get("action") == "sync_all_rooms":
             from .backends.registry import get_backend
-            from .backends.voxbento_api import (
-                create_voxbento_event,
-                subscribe_to_voxbento_webhooks,
-                verify_webhook_subscription,
-            )
+            from .backends.voxbento_api import create_voxbento_event, subscribe_to_voxbento_webhooks
             from .backends.voxbento_oauth import VoxbentoTemporarilyUnavailable
             from .models import RoomInterpretation
 
@@ -244,16 +240,12 @@ class InterpretationOverview(
 
                 if not grant.webhook_scope_denied:
                     try:
-                        if grant.webhook_subscription_id and not grant.webhook_subscription_failed:
-                            if not verify_webhook_subscription(request.event):
-                                raise RuntimeError(_("VoxBento webhook setup did not complete"))
-                        else:
-                            subscribe_to_voxbento_webhooks(request.event, force=True)
-                            grant.refresh_from_db()
-                            if (
-                                not grant.webhook_subscription_id and not grant.webhook_scope_denied
-                            ) or grant.webhook_subscription_failed:
-                                raise RuntimeError(_("VoxBento webhook setup did not complete"))
+                        subscribe_to_voxbento_webhooks(request.event, force=True)
+                        grant.refresh_from_db()
+                        if (
+                            not grant.webhook_subscription_id and not grant.webhook_scope_denied
+                        ) or grant.webhook_subscription_failed:
+                            raise RuntimeError(_("VoxBento webhook setup did not complete"))
                     except Exception as e:
                         logger.warning("Retry sync subscribe_to_voxbento_webhooks failed: %s", e)
                         grant.webhook_subscription_failed = True

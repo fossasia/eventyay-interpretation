@@ -493,12 +493,22 @@ def get_voxbento_room_langs(event: Event, room_id: int) -> set[str]:
         return set()
 
 
-def verify_webhook_subscription(event) -> bool:
-    """Verify the event's VoxBento webhook subscription is present and active.
+def _has_required_event_types(api_url: str, headers: dict, subscription: dict) -> bool:
+    """Return False only when VoxBento reports known event types missing from *subscription*."""
+    try:
+        required = set(_known_event_types(api_url, headers))
+    except requests.RequestException:
+        return True
+    return required <= set(subscription.get("event_types") or [])
 
-    If the saved subscription ID is missing from ``GET /api/v1/webhooks`` or
-    marked ``is_active=False``, re-subscribes with ``force=True``. Sets
-    ``grant.webhook_subscription_failed = True`` if recovery fails.
+
+def verify_webhook_subscription(event) -> bool:
+    """Verify the event's VoxBento webhook subscription is present, active, and covers known events.
+
+    If the saved subscription ID is missing from ``GET /api/v1/webhooks``,
+    marked inactive, or missing known event types, re-subscribes with
+    ``force=True``. Sets ``grant.webhook_subscription_failed = True`` if
+    verification or recovery fails.
 
     Returns ``True`` when the subscription is healthy (or recovered), ``False``
     otherwise.
@@ -523,17 +533,19 @@ def verify_webhook_subscription(event) -> bool:
         api_url = f"{base_url.rstrip('/')}/api/v1/webhooks"
         headers = {"Authorization": f"Bearer {access_token}"}
 
-        resp = requests.get(api_url, headers=headers, timeout=5.0)
-        resp.raise_for_status()
-        payload = resp.json()
-        if isinstance(payload, dict):
-            webhooks = payload.get("results") or payload.get("webhooks") or []
-        else:
-            webhooks = payload if isinstance(payload, list) else []
+        def _fetch_match(target_id: str) -> dict | None:
+            resp = requests.get(api_url, headers=headers, timeout=5.0)
+            resp.raise_for_status()
+            payload = resp.json()
+            if isinstance(payload, dict):
+                webhooks = payload.get("results") or payload.get("webhooks") or []
+            else:
+                webhooks = payload if isinstance(payload, list) else []
+            return next((w for w in webhooks if str(w.get("id")) == target_id), None)
 
         sub_id = str(grant.webhook_subscription_id)
-        match = next((w for w in webhooks if str(w.get("id")) == sub_id), None)
-        if match is not None and match.get("is_active", True):
+        match = _fetch_match(sub_id)
+        if match is not None and match.get("is_active") and _has_required_event_types(api_url, headers, match):
             return True
 
         subscribe_to_voxbento_webhooks(event, force=True)
@@ -543,6 +555,19 @@ def verify_webhook_subscription(event) -> bool:
                 grant.webhook_subscription_failed = True
                 grant.save(update_fields=["webhook_subscription_failed"])
             return False
+
+        # If the saved ID is unchanged, confirm VoxBento actually reactivated/repaired it.
+        if str(grant.webhook_subscription_id) == sub_id:
+            updated = _fetch_match(sub_id)
+            if (
+                updated is None
+                or not updated.get("is_active")
+                or not _has_required_event_types(api_url, headers, updated)
+            ):
+                grant.webhook_subscription_failed = True
+                grant.save(update_fields=["webhook_subscription_failed"])
+                return False
+
         return True
     except Exception:
         logger.exception("Failed to verify/recover VoxBento webhook subscription for event %s", event.id)
