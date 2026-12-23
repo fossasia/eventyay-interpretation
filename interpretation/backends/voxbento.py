@@ -69,14 +69,13 @@ class VoxbentoBackend(InterpreterBackend):
         return f"{event.slug}-{interpretation.room_id}"
 
     def sync_booths(self, event, interpretation) -> int:
-        from interpretation.tasks import ActiveSessionConflict, _do_sync_single_room_to_voxbento
+        from interpretation.room_sync import ActiveSessionConflict
+        from interpretation.tasks import _do_sync_single_room_to_voxbento
 
         from .voxbento_oauth import VoxbentoTemporarilyUnavailable
 
         try:
-            needs_retry = _do_sync_single_room_to_voxbento(
-                interpretation.room_id, event.id, "upsert", room_instance=interpretation.room
-            )
+            needs_retry = _do_sync_single_room_to_voxbento(interpretation.room_id, event.id, "upsert")
             if needs_retry:
                 raise VoxbentoTemporarilyUnavailable("Network error connecting to VoxBento API")
             from interpretation.models import RoomSyncStatus

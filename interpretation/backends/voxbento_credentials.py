@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import socket
 from urllib.parse import urlparse
 
 import requests
@@ -7,6 +9,9 @@ from eventyay.base.models import Event
 
 SETTING_VOXBENTO_BASE_URL = "interpretation_voxbento_base_url"
 SETTING_VOXBENTO_API_KEY = "interpretation_voxbento_api_key"
+
+LOCAL_HOSTS = ("localhost", "127.0.0.1")
+DOCKER_HOST = "host.docker.internal"
 
 EVENT_SETTINGS_KEYS = frozenset(
     {
@@ -36,10 +41,30 @@ def get_voxbento_base_url(event: Event) -> str:
         return ""
 
     parsed = urlparse(url)
-    if parsed.scheme != "https" and parsed.hostname not in ("localhost", "127.0.0.1"):
+    if parsed.scheme != "https" and parsed.hostname not in LOCAL_HOSTS:
         raise VoxbentoError("VoxBento Base URL must use HTTPS unless running locally.")
 
     return url
+
+
+def get_voxbento_server_url(event: Event) -> str:
+    """The base URL for requests that eventyay itself sends.
+
+    In a container, localhost is the container. Docker Desktop has a name for the machine it runs on, where a
+    local VoxBento listens.
+    """
+    url = get_voxbento_base_url(event)
+    parsed = urlparse(url)
+    if parsed.hostname not in LOCAL_HOSTS or not os.path.exists("/.dockerenv"):
+        return url
+    try:
+        socket.gethostbyname(DOCKER_HOST)
+    except OSError:
+        return url
+    # Only the host changes. Credentials and port stay as written, without parsing the port, which may be invalid.
+    userinfo, at, host_and_port = parsed.netloc.rpartition("@")
+    port = host_and_port[len(parsed.hostname) :]
+    return parsed._replace(netloc=f"{userinfo}{at}{DOCKER_HOST}{port}").geturl()
 
 
 def get_voxbento_api_key(event: Event) -> str:
@@ -61,9 +86,24 @@ def save_voxbento_credentials(event: Event, base_url: str, api_key: str) -> None
     event.settings.set(SETTING_VOXBENTO_API_KEY, api_key.strip())
 
 
+def webhook_used_by_other_event(grant, subscription_id) -> bool:
+    """
+    Return True if another connected event relies on this VoxBento webhook subscription.
+
+    VoxBento keeps one subscription per target URL, and all events share the same URL.
+    """
+    from ..models import VoxbentoOAuthGrant
+
+    return (
+        VoxbentoOAuthGrant.objects.filter(webhook_subscription_id=str(subscription_id), is_disconnected=False)
+        .exclude(pk=grant.pk)
+        .exists()
+    )
+
+
 def clear_voxbento_credentials(event: Event) -> None:
     try:
-        base_url = get_voxbento_base_url(event)
+        base_url = get_voxbento_server_url(event)
     except VoxbentoError:
         base_url = ""
     for key in EVENT_SETTINGS_KEYS:
@@ -89,14 +129,16 @@ def clear_voxbento_credentials(event: Event) -> None:
         import redis.exceptions
 
         try:
-            with _get_cache_lock(lock_key, timeout=22, blocking_timeout=24):
+            with _get_cache_lock(lock_key, timeout=22, blocking_timeout=32):
                 grant.refresh_from_db()
 
                 # Best effort revoke and webhook delete
                 if base_url:
                     try:
-                        # Attempt remote webhook deletion
-                        if grant.webhook_subscription_id:
+                        # Attempt remote webhook deletion, unless another event still needs it
+                        if grant.webhook_subscription_id and not webhook_used_by_other_event(
+                            grant, grant.webhook_subscription_id
+                        ):
                             api_url = f"{base_url.rstrip('/')}/api/v1/webhooks"
                             access_token = grant.access_token
                             if access_token:

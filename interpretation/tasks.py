@@ -12,11 +12,10 @@ from eventyay.base.models import Event, Room
 from .backends.voxbento_api import (
     create_voxbento_event,
     delete_voxbento_room,
+    is_webhook_subscription_healthy,
     subscribe_to_voxbento_webhooks,
-    sync_voxbento_room,
 )
-from .backends.voxbento_credentials import get_voxbento_base_url
-from .language_map import language_code_for_name
+from .room_sync import ActiveSessionConflict, is_connection_ended, link_new_room, mark_disconnected, sync_room
 
 logger = logging.getLogger(__name__)
 
@@ -196,10 +195,8 @@ def _extract_langs_from_module_config(module_config) -> set:
                     langs.add(language_code_for_name(lang_name))
     return langs
 
-
-def _do_sync_single_room_to_voxbento(
-    room_id: int, event_id: int, action: str, room_instance=None, old_module_config=None
-) -> bool:
+    ``room_being_saved`` is the room when its new values are not in the database yet.
+    """
     try:
         event = Event._base_manager.get(pk=event_id)
         grant = getattr(event, "voxbento_oauth_grant", None)
@@ -207,6 +204,9 @@ def _do_sync_single_room_to_voxbento(
             return False
 
         if action == "delete":
+            # A retry may come after the room was restored here. Rows deleted for good are deleted there too.
+            if Room.objects.filter(pk=room_id, deleted=False).exists():
+                return False
             delete_voxbento_room(event, room_id)
             return False
 
@@ -412,7 +412,8 @@ def sync_single_room_to_voxbento(self, room_id: int, event_id: int, action: str)
         return
     if needs_retry:
         try:
-            self.retry()
+            # 10 seconds to about 3 minutes. Without a countdown, Celery waits 3 minutes each time.
+            self.retry(countdown=10 * 2**self.request.retries)
         except MaxRetriesExceededError:
             logger.error(f"Max retries exceeded syncing room {room_id}")
             _mark_room_sync_failed(room_id, "VoxBento could not be reached after several attempts.")

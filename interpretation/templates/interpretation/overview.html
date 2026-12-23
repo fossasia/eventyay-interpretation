@@ -69,6 +69,17 @@
             </div>
         {% endif %}
     {% endif %}
+    {% if voxbento_hidden_in_video %}
+        <div class="alert alert-info" style="margin-top: 0; margin-bottom: 16px;">
+            {% trans "VoxBento is connected, but the video rooms still show the languages from their own room settings." %}
+            <form method="post" style="display:inline-block; margin-left: 10px; margin-bottom:0;">
+                {% csrf_token %}
+                <input type="hidden" name="{{ event_settings_form.interpretation_is_enabled.html_name }}" value="on">
+                <input type="hidden" name="{{ event_settings_form.interpretation_use_plugin_streams.html_name }}" value="on">
+                <button type="submit" name="{{ event_settings_save_key }}" value="1" class="btn btn-default btn-xs">{% trans "Show the VoxBento languages" %}</button>
+            </form>
+        </div>
+    {% endif %}
     <div style="margin-top: 0; margin-bottom: 16px;">
         <!-- Search Bar -->
         <div class="form-group search-container">

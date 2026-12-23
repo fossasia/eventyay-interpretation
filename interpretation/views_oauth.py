@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import base64
 import hashlib
 import logging
@@ -21,9 +23,10 @@ from eventyay.base.models import Event
 from eventyay.base.settings import GlobalSettingsObject
 from eventyay.control.permissions import EventPermissionRequiredMixin
 
-from .backends.voxbento_credentials import get_voxbento_base_url
+from .backends.voxbento_credentials import get_voxbento_base_url, get_voxbento_server_url
 from .backends.voxbento_oauth import _get_cache_lock
 from .models import VoxbentoOAuthGrant
+from .settings import use_plugin_streams_after_connect
 from .tasks import sync_voxbento_connection
 
 logger = logging.getLogger(__name__)
@@ -208,7 +211,7 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
         redirect_uri = redirect_uri.split("?")[0]  # Strip automatically appended ?event= kwargs
 
         try:
-            voxbento_base = get_voxbento_base_url(event)
+            voxbento_base = get_voxbento_server_url(event)
         except Exception as e:
             msg = str(e)
             messages.error(request, msg)
@@ -218,9 +221,6 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
             msg = _("VoxBento Base URL is not configured.")
             messages.error(request, msg)
             return self._popup_response(dashboard_url, success=False, error_message=msg)
-
-        old_access_token = None
-        old_webhook_id = None
 
         try:
             resp = requests.post(
@@ -249,8 +249,8 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
                 "expires_at": expires_at,
                 "needs_reauth": False,
                 "is_disconnected": False,
+                # Makes the sync subscribe again. The old secret stays valid until the sync saves the new one.
                 "webhook_subscription_id": None,
-                "webhook_secret_key": None,
             }
 
             try:
@@ -259,11 +259,8 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
                     f"voxbento:refresh:{existing_grant.id}" if existing_grant else f"voxbento:refresh:new:{event.id}"
                 )
                 try:
-                    with _get_cache_lock(lock_key, timeout=10, blocking_timeout=12):
+                    with _get_cache_lock(lock_key, timeout=10, blocking_timeout=32):
                         with transaction.atomic():
-                            existing_grant = VoxbentoOAuthGrant.objects.select_for_update().filter(event=event).first()
-                            old_access_token = existing_grant.access_token if existing_grant else None
-                            old_webhook_id = existing_grant.webhook_subscription_id if existing_grant else None
                             grant, created = VoxbentoOAuthGrant.objects.update_or_create(
                                 event=event,
                                 defaults=defaults,
@@ -275,28 +272,14 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
             except IntegrityError:
                 with transaction.atomic():
                     grant = VoxbentoOAuthGrant.objects.select_for_update().get(event=event)
-                    old_access_token = grant.access_token
-                    old_webhook_id = grant.webhook_subscription_id
                     for k, v in defaults.items():
                         setattr(grant, k, v)
                     grant.save()
 
+            # Keep the old webhook: VoxBento hands it back for the same URL, and other events may share it.
+            use_plugin_streams_after_connect(event)
             transaction.on_commit(lambda: sync_voxbento_connection.delay(event.id))
             messages.success(request, _("Successfully connected to VoxBento!"))
-
-            if old_webhook_id and old_access_token:
-                try:
-                    headers = {"Authorization": f"Bearer {old_access_token}"}
-                    delete_url = f"{voxbento_base.rstrip('/')}/api/v1/webhooks/{old_webhook_id}"
-                    del_resp = requests.delete(delete_url, headers=headers, timeout=(3.0, 5.0))
-                    if del_resp.status_code not in (204, 404):
-                        logger.warning(
-                            "Failed to delete old webhook during reconnect for event %s: %s",
-                            event.slug,
-                            del_resp.status_code,
-                        )
-                except requests.exceptions.RequestException as e:
-                    logger.warning(f"Failed to delete old webhook during reconnect for event {event.slug}: {e}")
 
         except Exception as e:
             err_msg = str(e) or e.__class__.__name__

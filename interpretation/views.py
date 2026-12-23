@@ -36,6 +36,7 @@ from .room_control import (
     stop_room_session,
     update_room_interpretation,
 )
+from .settings import is_interpretation_enabled, use_plugin_language_streams
 
 PLUGIN_MODULE = "interpretation"
 
@@ -197,6 +198,9 @@ class InterpretationOverview(
         except Exception:
             pass
         context["voxbento_globally_configured"] = bool(client_id and voxbento_base)
+        context["voxbento_hidden_in_video"] = bool(
+            grant and not grant.is_disconnected and is_interpretation_enabled(event)
+        ) and not use_plugin_language_streams(event)
         context["services_only"] = request.GET.get("panel") == "services"
 
         return render(request, self.template_name, context)

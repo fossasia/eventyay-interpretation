@@ -104,6 +104,12 @@ class RoomInterpretation(LoggedModel):
         default=dict,
         blank=True,
     )
+    voxbento_state = models.JSONField(
+        default=dict,
+        blank=True,
+        editable=False,
+        help_text=_("What eventyay and VoxBento last agreed on for this room. See room_sync.py."),
+    )
     backend_session_id = models.CharField(
         verbose_name=_("Backend session ID"),
         max_length=64,
@@ -155,6 +161,9 @@ class VoxbentoOAuthGrant(LoggedModel):
     gemini_api_key = EncryptedTextField(null=True, blank=True)
     anthropic_api_key = EncryptedTextField(null=True, blank=True)
     groq_api_key = EncryptedTextField(null=True, blank=True)
+
+    # Tells an event that was deleted in VoxBento and made again from the one we synced with.
+    voxbento_event_id = models.CharField(max_length=64, blank=True, default="", editable=False)
 
     needs_reauth = models.BooleanField(default=False)
     is_disconnected = models.BooleanField(default=False)

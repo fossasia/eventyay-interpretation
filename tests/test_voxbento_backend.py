@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 import pytest
 
 from interpretation.backends.registry import (
@@ -10,10 +12,12 @@ from interpretation.backends.voxbento_credentials import (
     clear_voxbento_credentials,
     get_voxbento_api_key,
     get_voxbento_base_url,
+    get_voxbento_server_url,
     is_voxbento_configured,
     save_voxbento_credentials,
     voxbento_server_host,
 )
+from interpretation.backends.voxbento_oauth import VoxbentoTemporarilyUnavailable
 
 
 @pytest.fixture
@@ -61,3 +65,57 @@ def test_voxbento_backend_start(empty_event):
     # The start method for voxbento should return a composite ID
     session_id = backend.start(empty_event, interpretation, stream_url="")
     assert session_id == "my-event-42"
+
+
+def test_voxbento_backend_sync_booths_reraises_temporarily_unavailable(empty_event):
+    backend = get_backend(INTERPRETER_VOXBENTO)
+
+    class DummyInterpretation:
+        room_id = 42
+        room = None
+        target_languages = []
+
+    with (
+        patch("interpretation.tasks._do_sync_single_room_to_voxbento", return_value=True),
+        pytest.raises(VoxbentoTemporarilyUnavailable),
+    ):
+        backend.sync_booths(empty_event, DummyInterpretation())
+
+
+@pytest.mark.parametrize(
+    "base_url, in_container, docker_desktop, expected",
+    [
+        ("http://localhost:8001", True, True, "http://host.docker.internal:8001"),
+        ("http://localhost:8001", True, False, "http://localhost:8001"),
+        ("http://localhost:8001", False, True, "http://localhost:8001"),
+        ("https://voxbento.test/base", True, True, "https://voxbento.test/base"),
+        ("http://user:secret@localhost:8001/base", True, True, "http://user:secret@host.docker.internal:8001/base"),
+        ("http://localhost/base", True, True, "http://host.docker.internal/base"),
+        ("http://localhost:99999", True, True, "http://host.docker.internal:99999"),
+    ],
+)
+def test_requests_from_a_container_reach_the_machine(
+    empty_event, monkeypatch, base_url, in_container, docker_desktop, expected
+):
+    def resolve(host):
+        if not docker_desktop:
+            raise OSError
+        return "192.0.2.1"
+
+    credentials = "interpretation.backends.voxbento_credentials."
+    monkeypatch.setattr(credentials + "get_voxbento_base_url", lambda event: base_url)
+    monkeypatch.setattr(credentials + "os.path.exists", lambda path: in_container)
+    monkeypatch.setattr(credentials + "socket.gethostbyname", resolve)
+    assert get_voxbento_server_url(empty_event) == expected
+
+
+def test_an_unusable_base_url_is_an_error_answer(empty_event):
+    from interpretation.api import RoomInterpretationViewSet
+    from interpretation.backends.voxbento_credentials import VoxbentoError
+
+    view = RoomInterpretationViewSet()
+    view.event = empty_event
+    with patch(
+        "interpretation.backends.voxbento_credentials.get_voxbento_server_url", side_effect=VoxbentoError("bad")
+    ):
+        assert view._make_voxbento_request("GET", "api/v1/x") == (None, False, {"detail": "bad", "status": 400})
