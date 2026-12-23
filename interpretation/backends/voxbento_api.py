@@ -507,20 +507,22 @@ def verify_webhook_subscription(event) -> bool:
     if not grant or grant.webhook_scope_denied or not grant.webhook_subscription_id:
         return False
 
-    base_url = get_voxbento_base_url(event)
-    if not base_url:
-        return False
-
-    access_token = get_valid_access_token(grant.id)
-    if not access_token:
-        grant.webhook_subscription_failed = True
-        grant.save(update_fields=["webhook_subscription_failed"])
-        return False
-
-    api_url = f"{base_url.rstrip('/')}/api/v1/webhooks"
-    headers = {"Authorization": f"Bearer {access_token}"}
-
     try:
+        base_url = get_voxbento_base_url(event)
+        if not base_url:
+            grant.webhook_subscription_failed = True
+            grant.save(update_fields=["webhook_subscription_failed"])
+            return False
+
+        access_token = get_valid_access_token(grant.id)
+        if not access_token:
+            grant.webhook_subscription_failed = True
+            grant.save(update_fields=["webhook_subscription_failed"])
+            return False
+
+        api_url = f"{base_url.rstrip('/')}/api/v1/webhooks"
+        headers = {"Authorization": f"Bearer {access_token}"}
+
         resp = requests.get(api_url, headers=headers, timeout=5.0)
         resp.raise_for_status()
         payload = resp.json()
@@ -536,7 +538,12 @@ def verify_webhook_subscription(event) -> bool:
 
         subscribe_to_voxbento_webhooks(event, force=True)
         grant.refresh_from_db()
-        return bool(grant.webhook_subscription_id) and not grant.webhook_subscription_failed
+        if grant.webhook_scope_denied or grant.webhook_subscription_failed or not grant.webhook_subscription_id:
+            if not grant.webhook_subscription_failed:
+                grant.webhook_subscription_failed = True
+                grant.save(update_fields=["webhook_subscription_failed"])
+            return False
+        return True
     except Exception:
         logger.exception("Failed to verify/recover VoxBento webhook subscription for event %s", event.id)
         grant.webhook_subscription_failed = True

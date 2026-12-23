@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from django.dispatch import receiver
 from django.utils.translation import gettext_lazy as _
 from eventyay.base.settings import settings_hierarkey

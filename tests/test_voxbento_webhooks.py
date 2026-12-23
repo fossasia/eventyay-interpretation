@@ -65,3 +65,12 @@ def test_verify_webhook_subscription_marks_failed_on_error(monkeypatch):
     assert voxbento_api.verify_webhook_subscription(event) is False
     assert event.voxbento_oauth_grant.webhook_subscription_failed is True
     event.voxbento_oauth_grant.save.assert_called_once_with(update_fields=["webhook_subscription_failed"])
+
+
+def test_verify_webhook_subscription_marks_failed_when_base_url_missing(monkeypatch):
+    event = _make_event("sub-1")
+    monkeypatch.setattr(voxbento_api, "get_voxbento_base_url", lambda _e: None)
+
+    assert voxbento_api.verify_webhook_subscription(event) is False
+    assert event.voxbento_oauth_grant.webhook_subscription_failed is True
+    event.voxbento_oauth_grant.save.assert_called_once_with(update_fields=["webhook_subscription_failed"])
