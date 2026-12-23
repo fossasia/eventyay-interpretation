@@ -356,8 +356,7 @@ def test_languages_from_the_video_room_settings_are_only_sent(event, room, grant
 
 def test_a_revoked_connection_asks_to_connect_again(synced_room, voxbento, grant):
     voxbento.token_valid = False
-    with pytest.raises(room_sync.VoxbentoReauthorizationRequired):
-        synced_room.save()
+    synced_room.save()
     grant.refresh_from_db()
     assert grant.needs_reauth is True
 
@@ -396,10 +395,31 @@ def test_a_401_when_saving_room_settings_shows_reconnect_and_keeps_flag(
         },
     )
     assert response.status_code == 200
-    assert "VoxBento requires reauthorization" in response.content.decode()
+    content = response.content.decode()
+    assert "VoxBento requires reauthorization" in content
+    assert "Settings were saved, but this room was not synced to VoxBento" in content
+    assert "Saved interpretation settings" not in content
     grant.refresh_from_db()
     assert grant.needs_reauth is True
-    assert interpretation_of(synced_room).source_language == ""
+    assert interpretation_of(synced_room).source_language == "de"
+
+
+def test_a_non_voxbento_room_still_saves_when_the_event_needs_reauth(organizer_client, rooms_url, room, grant):
+    VoxbentoOAuthGrant.objects.filter(pk=grant.pk).update(needs_reauth=True)
+    prefix = f"room-{room.pk}"
+    response = organizer_client.post(
+        rooms_url,
+        {
+            "interpretation_room_id": str(room.pk),
+            "interpretation_room_action": "save",
+            f"{prefix}-interpreter": "none",
+        },
+        follow=True,
+    )
+    content = response.content.decode()
+    assert response.status_code == 200
+    assert "Saved interpretation settings" in content
+    assert "not synced to VoxBento" not in content
 
 
 def test_a_room_webhook_only_starts_a_sync(client, synced_room, voxbento):

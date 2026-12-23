@@ -43,6 +43,10 @@ from .settings import is_interpretation_enabled, use_plugin_language_streams
 
 PLUGIN_MODULE = "interpretation"
 VOXBENTO_REAUTH_MESSAGE = _("VoxBento requires reauthorization. Please reconnect via the Configure interpreters page.")
+VOXBENTO_SAVED_NOT_SYNCED_MESSAGE = _(
+    "Settings were saved, but this room was not synced to VoxBento. "
+    "Please reconnect via the Configure interpreters page."
+)
 
 logger = logging.getLogger(__name__)
 
@@ -502,6 +506,13 @@ class InterpretationRoomSettings(
                 from .backends.voxbento_api import sync_voxbento_api_keys
 
                 sync_voxbento_api_keys(event)
+
+            if interpretation is not None and interpretation.interpreter == RoomInterpretation.INTERPRETER_VOXBENTO:
+                connection = getattr(event, "voxbento_oauth_grant", None)
+                if connection is not None:
+                    connection.refresh_from_db(fields=["needs_reauth"])
+                    if connection.needs_reauth:
+                        return None, str(VOXBENTO_SAVED_NOT_SYNCED_MESSAGE)
 
         except ValueError as exc:
             return None, str(exc)

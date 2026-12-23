@@ -98,7 +98,7 @@ def _raise_appropriate_exception(msg: str, event_id: int = None):
 
 def _sync_now(room, being_saved: bool = False) -> None:
     """Sync while the organizer waits, so that a refused change can be shown. Try again later if VoxBento is down."""
-    from .backends.voxbento_oauth import VoxbentoRoomRejected
+    from .backends.voxbento_oauth import VoxbentoReauthorizationRequired, VoxbentoRoomRejected
 
     room_id, event_id = room.pk, room.event_id
     try:
@@ -107,7 +107,7 @@ def _sync_now(room, being_saved: bool = False) -> None:
         )
     except ActiveSessionConflict as e:
         _raise_appropriate_exception(str(e), event_id)
-    except VoxbentoRoomRejected:
+    except (VoxbentoRoomRejected, VoxbentoReauthorizationRequired):
         # Already logged and flagged in the sync; retrying won't help.
         return
     if needs_retry:
