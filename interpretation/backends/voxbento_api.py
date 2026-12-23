@@ -491,3 +491,52 @@ def get_voxbento_room_langs(event: Event, room_id: int) -> set[str]:
         return {b["language_code"] for b in booths_data if b.get("language_code")}
     except Exception:
         return set()
+
+
+def verify_webhook_subscription(event) -> bool:
+    """Verify the event's VoxBento webhook subscription is present and active.
+
+    If the saved subscription ID is missing from ``GET /api/v1/webhooks`` or
+    marked ``is_active=False``, re-subscribes with ``force=True``. Sets
+    ``grant.webhook_subscription_failed = True`` if recovery fails.
+
+    Returns ``True`` when the subscription is healthy (or recovered), ``False``
+    otherwise.
+    """
+    grant = getattr(event, "voxbento_oauth_grant", None)
+    if not grant or grant.webhook_scope_denied or not grant.webhook_subscription_id:
+        return False
+
+    base_url = get_voxbento_base_url(event)
+    if not base_url:
+        return False
+
+    access_token = get_valid_access_token(grant.id)
+    if not access_token:
+        return False
+
+    api_url = f"{base_url.rstrip('/')}/api/v1/webhooks"
+    headers = {"Authorization": f"Bearer {access_token}"}
+
+    try:
+        resp = requests.get(api_url, headers=headers, timeout=5.0)
+        resp.raise_for_status()
+        payload = resp.json()
+        if isinstance(payload, dict):
+            webhooks = payload.get("results") or payload.get("webhooks") or []
+        else:
+            webhooks = payload if isinstance(payload, list) else []
+
+        sub_id = str(grant.webhook_subscription_id)
+        match = next((w for w in webhooks if str(w.get("id")) == sub_id), None)
+        if match is not None and match.get("is_active", True):
+            return True
+
+        subscribe_to_voxbento_webhooks(event, force=True)
+        grant.refresh_from_db()
+        return bool(grant.webhook_subscription_id) and not grant.webhook_subscription_failed
+    except Exception:
+        logger.exception("Failed to verify/recover VoxBento webhook subscription for event %s", event.id)
+        grant.webhook_subscription_failed = True
+        grant.save(update_fields=["webhook_subscription_failed"])
+        return False

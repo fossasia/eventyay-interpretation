@@ -238,9 +238,9 @@ class InterpretationOverview(
                         grant.save(update_fields=["event_provisioning_failed"])
                         messages.warning(request, _("VoxBento event provisioning failed: {e}").format(e=str(e)))
 
-                if not grant.webhook_subscription_id or grant.webhook_subscription_failed:
+                if not grant.webhook_scope_denied:
                     try:
-                        subscribe_to_voxbento_webhooks(request.event)
+                        subscribe_to_voxbento_webhooks(request.event, force=True)
                         grant.refresh_from_db()
                         if (
                             not grant.webhook_subscription_id and not grant.webhook_scope_denied
