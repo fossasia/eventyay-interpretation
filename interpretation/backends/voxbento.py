@@ -77,20 +77,17 @@ class VoxbentoBackend(InterpreterBackend):
         try:
             needs_retry = _do_sync_single_room_to_voxbento(interpretation.room_id, event.id, "upsert")
             if needs_retry:
-                raise VoxbentoTemporarilyUnavailable("The sync with VoxBento could not finish.")
-            from interpretation.models import RoomInterpretation
+                raise VoxbentoTemporarilyUnavailable("Network error connecting to VoxBento API")
+            from interpretation.models import RoomSyncStatus
 
-            # The sync may have taken over languages from VoxBento.
-            languages = (
-                RoomInterpretation.objects.filter(room_id=interpretation.room_id)
-                .values_list("target_languages", flat=True)
-                .first()
-            )
-            return len(languages) if languages else 1
-        except VoxbentoTemporarilyUnavailable:
-            raise
+            rejected = RoomSyncStatus.objects.filter(room_id=interpretation.room_id).first()
+            if rejected:
+                raise Exception(rejected.reason)
+            return len(interpretation.target_languages) if interpretation.target_languages else 1
         except ActiveSessionConflict as e:
             raise Exception(str(e)) from e
+        except VoxbentoTemporarilyUnavailable:
+            raise
         except Exception as e:
             raise Exception(str(e)) from e
 

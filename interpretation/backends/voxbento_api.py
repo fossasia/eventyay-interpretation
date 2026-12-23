@@ -296,61 +296,26 @@ def delete_voxbento_event(event: Event) -> None:
     resp.raise_for_status()
 
 
-def get_voxbento_room(event: Event, room_id: int, access_token: str | None = None) -> dict | None:
-    """
-    Return the room as VoxBento has it now, or None when it doesn't have the room.
-
-    Raises VoxbentoEventGone when it doesn't have the event, and VoxbentoRoomReadUnsupported for versions
-    without this endpoint.
-    """
-    from ..models import VoxbentoOAuthGrant
-
-    base_url = get_voxbento_base_url(event)
-    if access_token is None and base_url:
-        access_token = get_valid_access_token(event.voxbento_oauth_grant.id)
-    if not access_token or not base_url:
-        raise requests.RequestException("Not connected to VoxBento.")
-
-    api_url = f"{base_url.rstrip('/')}/api/v1/events/{event.slug}/rooms/{room_id}"
-    resp = requests.get(api_url, headers={"Authorization": f"Bearer {access_token}"}, timeout=5.0)
-    if resp.status_code == 405:
-        raise VoxbentoRoomReadUnsupported
-    if resp.status_code == 401:
-        # Disconnected in VoxBento. Asking again can't help until someone connects again.
-        with transaction.atomic():
-            grant = VoxbentoOAuthGrant.objects.select_for_update().filter(event=event).first()
-            # Unless the event was connected again while we asked.
-            if grant and grant.access_token == access_token:
-                grant.needs_reauth = True
-                grant.save(update_fields=["needs_reauth"])
-        raise VoxbentoReauthorizationRequired("VoxBento rejected the access token")
-    if resp.status_code == 404:
-        if resp.json().get("detail") == "Event not found":
-            raise VoxbentoEventGone(access_token)
-        return None
-    resp.raise_for_status()
-    return resp.json()
-
-
-def sync_voxbento_room(event: Event, room_id: int, payload: dict) -> dict:
+def sync_voxbento_room(event: Event, room_id: int, payload: dict) -> dict | None:
     """
     Upserts the room in VoxBento via PUT /api/v1/events/{event_slug}/rooms/{room_id}
-    Returns the JSON response from VoxBento on success.
+    Returns the JSON response from VoxBento on success, or None when no request was sent
+    (no grant, base URL or access token).
     Raises RequestException on HTTP errors (except 409).
     If 409 is returned (e.g. active session blocking sync), returns {"error": 409}.
     """
     grant = getattr(event, "voxbento_oauth_grant", None)
     if not grant:
-        return {}
+        return None
 
     base_url = get_voxbento_base_url(event)
     if not base_url:
-        return {}
+        return None
 
     api_url = f"{base_url.rstrip('/')}/api/v1/events/{event.slug}/rooms/{room_id}"
     access_token = get_valid_access_token(grant.id)
     if not access_token:
-        return {}
+        return None
 
     headers = {
         "Authorization": f"Bearer {access_token}",

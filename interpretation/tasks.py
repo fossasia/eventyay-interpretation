@@ -6,6 +6,7 @@ import redis
 import requests
 from celery import shared_task
 from celery.exceptions import MaxRetriesExceededError
+from django.utils import timezone
 from eventyay.base.models import Event, Room
 
 from .backends.voxbento_api import (
@@ -139,8 +140,60 @@ def sync_all_rooms_to_voxbento(self, event_id: int) -> None:
         logger.error(f"Failed to bulk sync rooms for event {event_id}: {e}", exc_info=True)
 
 
-def _do_sync_single_room_to_voxbento(room_id: int, event_id: int, action: str, room_being_saved=None) -> bool:
-    """Sync one room now. Returns True when VoxBento could not be reached and the caller should try again.
+class ActiveSessionConflict(Exception):
+    pass
+
+
+def _sanitize_reason(text, limit: int = 200) -> str:
+    """Make a VoxBento error text safe to store and show: printable, one line, short."""
+    cleaned = " ".join("".join(ch if ch.isprintable() else " " for ch in str(text or "")).split())
+    return cleaned if len(cleaned) <= limit else cleaned[: limit - 1] + "\u2026"
+
+
+# Statuses a retry can fix; the rest of 4xx means VoxBento refuses this payload every time.
+_RETRYABLE_CLIENT_ERRORS = (401, 408, 429)
+
+
+def _rejection_reason(response) -> str:
+    """VoxBento's own explanation of a refused sync, falling back to the status code."""
+    detail = ""
+    try:
+        body = response.json()
+        if isinstance(body, dict):
+            detail = body.get("detail") or body.get("message") or body.get("error") or ""
+        if isinstance(detail, (list, dict)):
+            detail = str(detail)
+    except ValueError:
+        detail = response.text or ""
+    return f"VoxBento rejected the sync (HTTP {response.status_code})" + (f": {detail}" if detail else "")
+
+
+def _mark_room_sync_failed(room_id: int, reason) -> None:
+    from .models import RoomSyncStatus
+
+    if Room.objects.filter(id=room_id).exists():  # the room may have been deleted meanwhile
+        RoomSyncStatus.objects.update_or_create(room_id=room_id, defaults={"reason": _sanitize_reason(reason)})
+
+
+def _clear_room_sync_failed(room_id: int, started) -> None:
+    """Clear failures recorded before this sync started; a newer sync's failure stays."""
+    from .models import RoomSyncStatus
+
+    RoomSyncStatus.objects.filter(room_id=room_id, updated__lt=started).delete()
+
+
+def _extract_langs_from_module_config(module_config) -> set:
+    """Extract language codes from an Eventyay Room module_config list."""
+    langs = set()
+    if not module_config:
+        return langs
+    for module in module_config:
+        if module.get("type") in ("livestream.youtube", "livestream.native"):
+            for lang_entry in module.get("config", {}).get("languageUrls", []):
+                lang_name = lang_entry.get("language")
+                if lang_name:
+                    langs.add(language_code_for_name(lang_name))
+    return langs
 
     ``room_being_saved`` is the room when its new values are not in the database yet.
     """
@@ -157,27 +210,195 @@ def _do_sync_single_room_to_voxbento(room_id: int, event_id: int, action: str, r
             delete_voxbento_room(event, room_id)
             return False
 
-        room = room_being_saved or Room.objects.get(id=room_id)
-        if room.deleted:
-            return False
-        try:
-            if not sync_room(event, room, being_saved=room_being_saved is not None):
-                return True
-        except ActiveSessionConflict:
-            logger.error("VoxBento refused to sync room %s due to active session. Aborting.", room_id)
-            grant.room_sync_failed = True
-            grant.save(update_fields=["room_sync_failed"])
-            raise
+        room = room_instance if room_instance else Room.objects.get(id=room_id)
+        from .models import RoomInterpretation
 
-        # On success, clear the sync failure flag if it was previously set
-        if grant.room_sync_failed:
-            grant.room_sync_failed = False
-            grant.save(update_fields=["room_sync_failed"])
+        interpretation = RoomInterpretation.objects.filter(room_id=room.id).first()
+
+        payload = {
+            "name": str(room.name),
+            "target_languages": [],
+            "enable_transcription": getattr(interpretation, "enable_transcription", False) if interpretation else False,
+            "transcription_provider": (getattr(interpretation, "transcription_provider", "") or None)
+            if interpretation
+            else None,
+            "transcription_model": (getattr(interpretation, "transcription_model", "") or None)
+            if interpretation
+            else None,
+            "source_language": (getattr(interpretation, "source_language", "") or None) if interpretation else None,
+            "enable_translation": getattr(interpretation, "enable_translation", False) if interpretation else False,
+            "translation_provider": (getattr(interpretation, "translation_provider", "") or None)
+            if interpretation
+            else None,
+            "translation_model": (getattr(interpretation, "translation_model", "") or None) if interpretation else None,
+        }
+
+        from interpretation.backends.voxbento_api import get_voxbento_room_langs
+        from interpretation.settings import use_plugin_language_streams
+
+        use_plugin_streams = use_plugin_language_streams(event)
+        if use_plugin_streams:
+            if (
+                interpretation
+                and interpretation.room_enabled
+                and interpretation.interpreter == "voxbento"
+                and interpretation.target_languages
+            ):
+                new_lang_set = set(interpretation.target_languages)
+            else:
+                new_lang_set = set()
+        else:
+            # When not using plugin streams, we pull the target languages from the Eventyay room config
+            # so VoxBento creates the necessary WHEP endpoint booths for them.
+            new_lang_set = _extract_langs_from_module_config(room.module_config)
+
+        payload["target_languages"] = list(new_lang_set)
+
+        started = timezone.now()
+        response_data = sync_voxbento_room(event, room_id, payload)
+        if response_data is None:
+            # No request went out (no base URL or token): keep any recorded failure.
+            return False
+
+        voxbento_room_id = response_data.get("room_id")
+        if (
+            voxbento_room_id
+            and interpretation
+            and interpretation.interpreter == RoomInterpretation.INTERPRETER_VOXBENTO
+        ):
+            from django.db import transaction
+
+            with transaction.atomic():
+                latest_interp = type(interpretation).objects.select_for_update().filter(pk=interpretation.pk).first()
+                if latest_interp:
+                    config = dict(latest_interp.backend_config) if latest_interp.backend_config else {}
+                    config["voxbento_room_id"] = str(voxbento_room_id)
+                    # Use update() to avoid triggering post_save signals which cause RecursionError
+                    type(interpretation).objects.filter(pk=interpretation.pk).update(
+                        backend_session_id=str(voxbento_room_id),
+                        backend_config=config,
+                    )
+
+        if response_data.get("error") == 409:
+            # We got a 409, meaning an active session was found.
+            # To be certain we actually attempted to remove a language, we fetch the
+            # remote state of VoxBento and compare it with what we just sent.
+            old_lang_set = get_voxbento_room_langs(event, room_id)
+            langs_being_removed = old_lang_set - new_lang_set
+
+            if langs_being_removed:
+                # A language with an active session is being deleted — block the save.
+                logger.error("VoxBento refused to sync room %s due to active session. Aborting.", room_id)
+                detail = _sanitize_reason(
+                    response_data.get("detail", "Cannot remove language while it has an active session running.")
+                )
+                _mark_room_sync_failed(room.id, detail)
+                raise ActiveSessionConflict(detail)
+            else:
+                # 409 with no language deletions = stale VoxBento registry state. Safe to ignore.
+                logger.warning(
+                    "VoxBento returned 409 for room %s but no languages are being removed. Ignoring stale state.",
+                    room_id,
+                )
+                return False
+
+        _clear_room_sync_failed(room.id, started)
+
+        if response_data and "booths" in response_data:
+            base_url = get_voxbento_base_url(event).rstrip("/")
+            returned_urls = {}
+            booths_data = response_data["booths"]
+            if isinstance(booths_data, dict):
+                returned_urls = booths_data
+            elif isinstance(booths_data, list):
+                for b in booths_data:
+                    # Note: Voxbento API does not include a 'type' field on booth objects;
+                    # all booths in this response are human interpreter booths.
+                    whep_url = b.get("whep_url")
+                    if not whep_url:
+                        whip_path = b.get("whip_path")
+                        if whip_path:
+                            whep_url = f"{base_url}/{whip_path}/whep"
+                    if whep_url:
+                        lang_key = b.get("language") or b.get("language_code")
+                        if lang_key:
+                            returned_urls[lang_key] = whep_url
+
+            if not room_instance:
+                room.refresh_from_db()
+
+            if use_plugin_streams:
+                interpretation = getattr(room, "interpretation", None)
+                if interpretation:
+                    # Update language_streams
+                    new_streams = list(interpretation.language_streams) if interpretation.language_streams else []
+
+                    # Convert to a dict to update/merge urls
+                    stream_dict = {entry["language"]: entry for entry in new_streams if "language" in entry}
+                    needs_save = False
+
+                    from .language_map import language_code_for_name, language_name_for_code
+
+                    # Create a reverse lookup for code -> Name
+                    code_to_name = {language_code_for_name(name): name for name in stream_dict.keys()}
+
+                    for lang_code, full_url in returned_urls.items():
+                        lang_name = code_to_name.get(lang_code)
+                        if lang_name and lang_name in stream_dict:
+                            existing = stream_dict[lang_name].get("youtube_id") or ""
+                            if not existing or "/whep" in existing or "localhost" in existing:
+                                if existing != full_url:
+                                    stream_dict[lang_name]["youtube_id"] = full_url
+                                    needs_save = True
+                        else:
+                            # Language added but wasn't in streams (edge case)
+                            resolved_name = language_name_for_code(lang_code)
+                            stream_dict[resolved_name] = {"language": resolved_name, "youtube_id": full_url}
+                            needs_save = True
+
+                    if needs_save:
+                        interpretation.language_streams = list(stream_dict.values())
+                        interpretation.save(update_fields=["language_streams"])
+            else:
+                needs_save = False
+                if room.module_config:
+                    for module in room.module_config:
+                        if module.get("type") in ("livestream.youtube", "livestream.native"):
+                            config = module.get("config", {})
+                            languages = config.get("languageUrls", [])
+                            for lang_entry in languages:
+                                lang_name = lang_entry.get("language")
+                                if lang_name:
+                                    lang_code = language_code_for_name(lang_name)
+                                    if lang_code in returned_urls:
+                                        full_url = returned_urls[lang_code]
+                                        existing = lang_entry.get("youtube_id") or ""
+                                        if not existing or "/whep" in existing or "localhost" in existing:
+                                            if existing != full_url:
+                                                lang_entry["youtube_id"] = full_url
+                                                needs_save = True
+
+                if needs_save:
+                    # Use update_fields to avoid re-triggering our pre_save signal.
+                    Room.objects.filter(id=room.id).update(module_config=room.module_config)
+
         return False
     except (Event.DoesNotExist, Room.DoesNotExist):
         if action != "delete":
             logger.warning(f"Entity does not exist for upsert room {room_id}")
         return False
+    except requests.HTTPError as e:
+        response = e.response
+        if (
+            response is not None
+            and 400 <= response.status_code < 500
+            and response.status_code not in _RETRYABLE_CLIENT_ERRORS
+        ):
+            logger.warning(f"VoxBento rejected the sync of room {room_id}: HTTP {response.status_code}")
+            _mark_room_sync_failed(room_id, _rejection_reason(response))
+            return False
+        logger.warning(f"Request exception when syncing room {room_id}: {e}")
+        return True
     except requests.RequestException as e:
         logger.warning(f"Request exception when syncing room {room_id}: {e}")
         return True
@@ -195,59 +416,4 @@ def sync_single_room_to_voxbento(self, room_id: int, event_id: int, action: str)
             self.retry(countdown=10 * 2**self.request.retries)
         except MaxRetriesExceededError:
             logger.error(f"Max retries exceeded syncing room {room_id}")
-            try:
-                event = Event._base_manager.get(pk=event_id)
-                if hasattr(event, "voxbento_oauth_grant"):
-                    grant = event.voxbento_oauth_grant
-                    grant.room_sync_failed = True
-                    grant.save(update_fields=["room_sync_failed"])
-            except Event.DoesNotExist:
-                pass
-
-
-@shared_task(bind=True, max_retries=5, retry_backoff=True)
-def add_room_from_voxbento(self, event_id: int, voxbento_room_id: int, name: str) -> None:
-    """Add a room that was created in VoxBento."""
-    try:
-        event = Event._base_manager.get(pk=event_id)
-        room = link_new_room(event, voxbento_room_id, name)
-    except Event.DoesNotExist:
-        return
-    except requests.RequestException as e:
-        logger.warning(f"Could not link VoxBento room {voxbento_room_id} of event {event_id}: {e}")
-        self.retry(exc=e, countdown=10 * 2**self.request.retries)
-    if room:
-        sync_single_room_to_voxbento.delay(room.pk, event_id, "upsert")
-
-
-@shared_task(bind=True, max_retries=5, retry_backoff=True)
-def disconnect_if_ended(self, event_id: int, event_deleted: bool) -> None:
-    event = Event._base_manager.filter(pk=event_id).first()
-    grant = getattr(event, "voxbento_oauth_grant", None)
-    if not grant or grant.is_disconnected:
-        return
-    try:
-        refused_token = is_connection_ended(event)
-        if refused_token is not None:
-            mark_disconnected(event, event_deleted, access_token=refused_token)
-    except requests.RequestException as e:
-        self.retry(exc=e, countdown=10 * 2**self.request.retries)
-
-
-@shared_task
-def check_voxbento_connection(event_id: int) -> None:
-    """Repair the webhooks and compare all linked rooms, in case a webhook got lost.
-
-    A room made in VoxBento whose room.created webhook got lost is not found here. VoxBento's room list does not
-    say which of its rooms are linked, so an organizer adds such a room in eventyay.
-    """
-    event = Event._base_manager.filter(pk=event_id).first()
-    grant = getattr(event, "voxbento_oauth_grant", None)
-    if not grant or grant.is_disconnected or grant.needs_reauth or not grant.event_provisioned:
-        return
-    try:
-        if not grant.webhook_scope_denied and not is_webhook_subscription_healthy(event):
-            subscribe_to_voxbento_webhooks(event, force=True)
-    except requests.RequestException as e:
-        logger.warning(f"Could not check the VoxBento webhooks of event {event_id}: {e}")
-    sync_all_rooms_to_voxbento.delay(event_id)
+            _mark_room_sync_failed(room_id, "VoxBento could not be reached after several attempts.")
