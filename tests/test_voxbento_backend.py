@@ -156,11 +156,10 @@ def test_do_sync_single_room_500_retries(event, connected_room):
     assert grant.room_sync_failed is False
 
 
-def test_sync_single_room_task_does_not_retry_on_rejected():
+@pytest.mark.parametrize("failure", [VoxbentoRoomRejected("bad"), VoxbentoReauthorizationRequired("expired")])
+def test_sync_single_room_task_does_not_retry_permanent_failures(failure):
     with (
-        patch(
-            "interpretation.tasks._do_sync_single_room_to_voxbento", side_effect=VoxbentoRoomRejected("bad")
-        ) as mock_sync,
+        patch("interpretation.tasks._do_sync_single_room_to_voxbento", side_effect=failure) as mock_sync,
         patch.object(sync_single_room_to_voxbento, "retry") as mock_retry,
     ):
         sync_single_room_to_voxbento(1, 1, "upsert")
@@ -170,18 +169,15 @@ def test_sync_single_room_task_does_not_retry_on_rejected():
 
 
 @pytest.mark.django_db
-def test_do_sync_single_room_401_marks_needs_reauth(event, connected_room):
-    grant = VoxbentoOAuthGrant.objects.create(event=event)
-    resp = MagicMock(status_code=401, text="Unauthorized")
-    exc = requests.HTTPError(response=resp)
+def test_do_sync_single_room_401_raises_reauth(event, connected_room):
+    VoxbentoOAuthGrant.objects.create(event=event)
+    error = VoxbentoReauthorizationRequired("VoxBento rejected the access token", access_token="token")
 
-    with patch("interpretation.tasks.sync_room", side_effect=exc):
-        with pytest.raises(VoxbentoReauthorizationRequired):
+    with patch("interpretation.tasks.sync_room", side_effect=error):
+        with pytest.raises(VoxbentoReauthorizationRequired) as raised:
             _do_sync_single_room_to_voxbento(connected_room.id, event.id, "upsert")
 
-    grant.refresh_from_db()
-    assert grant.needs_reauth is True
-    assert grant.room_sync_failed is False
+    assert raised.value.access_token == "token"
 
 
 @pytest.mark.django_db
@@ -214,3 +210,18 @@ def test_sync_api_returns_400_on_voxbento_room_rejected(organizer_client, event,
 
     assert response.status_code == 400
     assert response.json()["detail"] == "Unsupported language: Persian"
+
+
+@pytest.mark.django_db
+def test_sync_api_returns_401_on_voxbento_reauth(organizer_client, event, connected_room):
+    url = (
+        f"/api/v1/organizers/{event.organizer.slug}/events/{event.slug}/rooms/{connected_room.pk}/interpretation/sync/"
+    )
+    with patch(
+        "interpretation.backends.voxbento.VoxbentoBackend.sync_booths",
+        side_effect=VoxbentoReauthorizationRequired("VoxBento rejected the access token"),
+    ):
+        response = organizer_client.post(url)
+
+    assert response.status_code == 401
+    assert "VoxBento requires reauthorization" in response.json()["detail"]

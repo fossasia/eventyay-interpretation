@@ -179,13 +179,10 @@ def _do_sync_single_room_to_voxbento(room_id: int, event_id: int, action: str, r
         if action != "delete":
             logger.warning(f"Entity does not exist for upsert room {room_id}")
         return False
+    except VoxbentoReauthorizationRequired:
+        raise
     except requests.RequestException as e:
         if isinstance(e, requests.HTTPError) and e.response is not None:
-            if e.response.status_code == 401:
-                if not grant.needs_reauth:
-                    grant.needs_reauth = True
-                    grant.save(update_fields=["needs_reauth"])
-                raise VoxbentoReauthorizationRequired("VoxBento rejected the access token") from e
             if e.response.status_code < 500 and e.response.status_code not in (408, 429):
                 try:
                     detail = e.response.json()["detail"]

@@ -356,9 +356,50 @@ def test_languages_from_the_video_room_settings_are_only_sent(event, room, grant
 
 def test_a_revoked_connection_asks_to_connect_again(synced_room, voxbento, grant):
     voxbento.token_valid = False
-    synced_room.save()
+    with pytest.raises(room_sync.VoxbentoReauthorizationRequired):
+        synced_room.save()
     grant.refresh_from_db()
     assert grant.needs_reauth is True
+
+
+def test_a_401_on_a_room_put_asks_to_connect_again(synced_room, voxbento, grant):
+    voxbento.token_valid = False
+    with pytest.raises(room_sync.VoxbentoReauthorizationRequired):
+        room_sync.sync_voxbento_room(synced_room.event, synced_room.pk, {"name": "Renamed"})
+    grant.refresh_from_db()
+    assert grant.needs_reauth is True
+
+
+def test_a_401_for_an_old_token_keeps_a_new_connection(synced_room, voxbento, grant):
+    voxbento.token_valid = False
+    VoxbentoOAuthGrant.objects.filter(pk=grant.pk).update(access_token="new")
+    with pytest.raises(room_sync.VoxbentoReauthorizationRequired):
+        room_sync.sync_voxbento_room(synced_room.event, synced_room.pk, {"name": "Renamed"})
+    grant.refresh_from_db()
+    assert (grant.access_token, grant.needs_reauth) == ("new", False)
+
+
+def test_a_401_when_saving_room_settings_shows_reconnect_and_keeps_flag(
+    organizer_client, rooms_url, synced_room, voxbento, grant
+):
+    synced_room.event.settings.set("interpretation_voxbento_base_url", "https://vb")
+    voxbento.token_valid = False
+    prefix = f"room-{synced_room.pk}"
+    response = organizer_client.post(
+        rooms_url,
+        {
+            "interpretation_room_id": str(synced_room.pk),
+            "interpretation_room_action": "save",
+            f"{prefix}-interpreter": "voxbento",
+            f"{prefix}-room_enabled": "on",
+            f"{prefix}-source_language": "de",
+        },
+    )
+    assert response.status_code == 200
+    assert "VoxBento requires reauthorization" in response.content.decode()
+    grant.refresh_from_db()
+    assert grant.needs_reauth is True
+    assert interpretation_of(synced_room).source_language == ""
 
 
 def test_a_room_webhook_only_starts_a_sync(client, synced_room, voxbento):

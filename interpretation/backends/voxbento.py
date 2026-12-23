@@ -72,7 +72,11 @@ class VoxbentoBackend(InterpreterBackend):
         from interpretation.room_sync import ActiveSessionConflict
         from interpretation.tasks import _do_sync_single_room_to_voxbento
 
-        from .voxbento_oauth import VoxbentoRoomRejected, VoxbentoTemporarilyUnavailable
+        from .voxbento_oauth import (
+            VoxbentoReauthorizationRequired,
+            VoxbentoRoomRejected,
+            VoxbentoTemporarilyUnavailable,
+        )
 
         try:
             needs_retry = _do_sync_single_room_to_voxbento(interpretation.room_id, event.id, "upsert")
@@ -87,7 +91,7 @@ class VoxbentoBackend(InterpreterBackend):
                 .first()
             )
             return len(languages) if languages else 1
-        except (VoxbentoRoomRejected, VoxbentoTemporarilyUnavailable):
+        except (VoxbentoRoomRejected, VoxbentoReauthorizationRequired, VoxbentoTemporarilyUnavailable):
             raise
         except ActiveSessionConflict as e:
             raise Exception(str(e)) from e
