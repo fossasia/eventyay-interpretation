@@ -10,7 +10,12 @@ from django.views import View
 from eventyay.control.permissions import EventPermissionRequiredMixin
 
 from .backends import get_backend, list_available_interpreters
-from .backends.voxbento_oauth import VoxbentoTemporarilyUnavailable
+from .backends.voxbento_oauth import (
+    VoxbentoReauthorizationRequired,
+    VoxbentoRoomRejected,
+    VoxbentoTemporarilyUnavailable,
+    mark_needs_reauth_if_current,
+)
 from .dashboard_stats import build_overview_context
 from .forms import (
     EVENT_SETTINGS_SAVE_KEY,
@@ -37,6 +42,11 @@ from .room_control import (
 from .settings import is_interpretation_enabled, use_plugin_language_streams
 
 PLUGIN_MODULE = "interpretation"
+VOXBENTO_REAUTH_MESSAGE = _("VoxBento requires reauthorization. Please reconnect via the Configure interpreters page.")
+VOXBENTO_SAVED_NOT_SYNCED_MESSAGE = _(
+    "Settings were saved, but this room was not synced to VoxBento. "
+    "Please reconnect via the Configure interpreters page."
+)
 
 logger = logging.getLogger(__name__)
 
@@ -173,9 +183,7 @@ class InterpretationOverview(
 
         grant = getattr(event, "voxbento_oauth_grant", None)
         if grant and grant.needs_reauth:
-            messages.warning(
-                request, _("VoxBento requires reauthorization. Please reconnect via the Configure interpreters page.")
-            )
+            messages.warning(request, VOXBENTO_REAUTH_MESSAGE)
 
         room_view = InterpretationRoomSettings()
         room_view.request = request
@@ -262,6 +270,9 @@ class InterpretationOverview(
                     synced += backend.sync_booths(request.event, interp)
                 except VoxbentoTemporarilyUnavailable:
                     messages.error(request, _("VoxBento is temporarily unavailable."))
+                    return redirect(_dashboard_url(request.event, request))
+                except VoxbentoReauthorizationRequired:
+                    messages.error(request, VOXBENTO_REAUTH_MESSAGE)
                     return redirect(_dashboard_url(request.event, request))
                 except Exception as e:
                     messages.error(request, _("Sync failed for room {r}: {e}").format(r=interp.room.name, e=str(e)))
@@ -496,16 +507,18 @@ class InterpretationRoomSettings(
 
                 sync_voxbento_api_keys(event)
 
+            if interpretation is not None and interpretation.interpreter == RoomInterpretation.INTERPRETER_VOXBENTO:
+                connection = getattr(event, "voxbento_oauth_grant", None)
+                if connection is not None:
+                    connection.refresh_from_db(fields=["needs_reauth"])
+                    if connection.needs_reauth:
+                        return None, str(VOXBENTO_SAVED_NOT_SYNCED_MESSAGE)
+
         except ValueError as exc:
             return None, str(exc)
-        except Exception as exc:
-            from .backends.voxbento_oauth import VoxbentoReauthorizationRequired
-
-            if isinstance(exc, VoxbentoReauthorizationRequired):
-                return None, str(
-                    _("VoxBento requires reauthorization. Please reconnect via the Configure interpreters page.")
-                )
-            raise
+        except VoxbentoReauthorizationRequired as exc:
+            mark_needs_reauth_if_current(event, exc.access_token)
+            return None, str(VOXBENTO_REAUTH_MESSAGE)
         return interpretation, None
 
     def _handle_room_save(self, request, room, event, prefix, redirect_url):
@@ -557,6 +570,16 @@ class InterpretationRoomSettings(
             backend = get_backend(interpretation.interpreter)
             try:
                 backend.sync_booths(event, interpretation)
+            except VoxbentoRoomRejected as exc:
+                messages.error(
+                    request,
+                    _("VoxBento rejected this room: %(reason)s") % {"reason": exc},
+                )
+                return redirect(redirect_url)
+            except VoxbentoReauthorizationRequired as exc:
+                mark_needs_reauth_if_current(event, exc.access_token)
+                messages.error(request, VOXBENTO_REAUTH_MESSAGE)
+                return redirect(redirect_url)
             except VoxbentoTemporarilyUnavailable:
                 messages.error(request, _("VoxBento is temporarily unavailable. Please try saving again later."))
                 return redirect(redirect_url)

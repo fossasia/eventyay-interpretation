@@ -18,10 +18,31 @@ class VoxbentoTemporarilyUnavailable(requests.RequestException):
     pass
 
 
+class VoxbentoRoomRejected(Exception):
+    """Raised when VoxBento permanently rejects a room sync (4xx other than 408/429)."""
+
+    pass
+
+
 class VoxbentoReauthorizationRequired(requests.RequestException):
     """Raised when the OAuth token is invalid/revoked and user must re-authenticate."""
 
-    pass
+    def __init__(self, *args, access_token=None):
+        super().__init__(*args)
+        self.access_token = access_token
+
+
+def mark_needs_reauth_if_current(event, access_token: str) -> bool:
+    """Remember VoxBento refused this token, unless the event was connected again since."""
+    from django.db import transaction
+
+    with transaction.atomic():
+        grant = VoxbentoOAuthGrant.objects.select_for_update().filter(event=event).first()
+        if not grant or not access_token or grant.access_token != access_token:
+            return False
+        grant.needs_reauth = True
+        grant.save(update_fields=["needs_reauth"])
+        return True
 
 
 def call_voxbento_refresh(refresh_token, base_url):
@@ -170,9 +191,11 @@ def get_valid_access_token(grant_id):
 
                 return grant.access_token
 
-            except VoxbentoReauthorizationRequired:
+            except VoxbentoReauthorizationRequired as exc:
                 grant.needs_reauth = True
                 grant.save(update_fields=["needs_reauth"])
+                if exc.access_token is None:
+                    exc.access_token = initial_access_token
                 raise
 
     except redis.exceptions.LockError:
