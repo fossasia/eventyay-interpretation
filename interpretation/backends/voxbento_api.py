@@ -5,6 +5,7 @@ import os
 import socket
 from urllib.parse import urljoin, urlparse
 
+import redis.exceptions
 import requests
 from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist
@@ -223,7 +224,8 @@ def check_voxbento_oauth_connection(event: Event, grant) -> None:
     except (VoxbentoReauthorizationRequired, ObjectDoesNotExist) as e:
         # ObjectDoesNotExist: the grant was deleted while the test was running.
         raise VoxbentoError(reconnect) from e
-    except requests.RequestException as e:
+    except (requests.RequestException, redis.exceptions.ConnectionError, redis.exceptions.TimeoutError) as e:
+        # The Redis errors come from the token refresh lock.
         logger.warning("VoxBento connection test failed for event %s: %s", event.id, e)
         raise VoxbentoError(unavailable) from e
 

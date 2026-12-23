@@ -4,6 +4,7 @@ from datetime import timedelta
 from unittest.mock import patch
 
 import pytest
+import redis.exceptions
 import requests
 from django.utils import timezone
 
@@ -148,3 +149,16 @@ def test_grant_deleted_during_the_test_asks_to_reconnect(grant):
 
     assert messages.error.called
     assert "connect to VoxBento again" in str(messages.error.call_args.args[1])
+
+
+@pytest.mark.django_db
+def test_redis_down_during_token_refresh_says_try_later(grant):
+    redis_down = patch(
+        "interpretation.backends.voxbento_api.get_valid_access_token",
+        side_effect=redis.exceptions.ConnectionError,
+    )
+    with redis_down, patch("interpretation.forms.messages") as messages:
+        verify_voxbento_connection(grant.event, request=None)
+
+    assert messages.error.called
+    assert "can't be reached right now" in str(messages.error.call_args.args[1])
