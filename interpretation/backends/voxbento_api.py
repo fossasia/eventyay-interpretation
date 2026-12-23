@@ -513,6 +513,8 @@ def verify_webhook_subscription(event) -> bool:
 
     access_token = get_valid_access_token(grant.id)
     if not access_token:
+        grant.webhook_subscription_failed = True
+        grant.save(update_fields=["webhook_subscription_failed"])
         return False
 
     api_url = f"{base_url.rstrip('/')}/api/v1/webhooks"

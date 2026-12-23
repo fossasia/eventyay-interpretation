@@ -168,3 +168,22 @@ def check_voxbento_connections(sender, **kwargs):
     for grant in current.select_related("event"):
         if PLUGIN_MODULE in grant.event.get_plugins() and is_interpretation_enabled(grant.event):
             check_voxbento_connection.delay(grant.event_id)
+
+
+@receiver(periodic_task, dispatch_uid="interpretation_verify_voxbento_webhooks")
+def verify_voxbento_webhooks_periodic(sender, **kwargs):
+    from django.core.cache import cache
+
+    from .backends.voxbento_api import verify_webhook_subscription
+
+    if not cache.add("interpretation:verify_voxbento_webhooks", True, timeout=300):
+        return
+
+    grants = (
+        VoxbentoOAuthGrant.objects.select_related("event")
+        .filter(is_disconnected=False, needs_reauth=False, webhook_scope_denied=False)
+        .exclude(webhook_subscription_id="")
+    )
+    for grant in grants:
+        if PLUGIN_MODULE in grant.event.get_plugins() and is_interpretation_enabled(grant.event):
+            verify_webhook_subscription(grant.event)
