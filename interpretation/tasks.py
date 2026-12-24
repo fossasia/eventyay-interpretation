@@ -124,6 +124,35 @@ def sync_voxbento_connection(self, event_id: int) -> None:
 
 
 @shared_task(bind=True, max_retries=5, retry_backoff=True)
+def sync_voxbento_event_organizers(self, event_id: int) -> None:
+    """Re-send the Eventyay organizer team without re-subscribing webhooks or syncing rooms."""
+    try:
+        event = Event._base_manager.get(pk=event_id)
+    except Event.DoesNotExist:
+        logger.warning(f"Event {event_id} does not exist. Cannot sync VoxBento organizers.")
+        return
+
+    grant = getattr(event, "voxbento_oauth_grant", None)
+    if not grant or grant.is_disconnected or grant.needs_reauth or not grant.event_provisioned:
+        return
+
+    try:
+        try:
+            create_voxbento_event(event)
+        except requests.HTTPError as e:
+            if e.response is not None and e.response.status_code < 500 and e.response.status_code not in (408, 429):
+                logger.error(f"VoxBento organizer sync failed with status {e.response.status_code}")
+                return
+            logger.warning(f"Could not sync VoxBento organizers for event {event_id}: {e}")
+            _retry_connection(self, e, event_id)
+        except (requests.RequestException, redis.exceptions.LockError) as e:
+            logger.warning(f"Could not sync VoxBento organizers for event {event_id}: {e}")
+            _retry_connection(self, e, event_id)
+    except MaxRetriesExceededError:
+        logger.error(f"Max retries exceeded syncing VoxBento organizers for event {event_id}")
+
+
+@shared_task(bind=True, max_retries=5, retry_backoff=True)
 def sync_all_rooms_to_voxbento(self, event_id: int) -> None:
     try:
         event = Event._base_manager.get(pk=event_id)

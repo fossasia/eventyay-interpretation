@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from django.dispatch import receiver
 from django.utils.translation import gettext_lazy as _
 from eventyay.base.settings import settings_hierarkey
@@ -65,9 +67,9 @@ from datetime import timedelta
 from asgiref.sync import async_to_sync
 from django.db import transaction
 from django.db.models import Q
-from django.db.models.signals import post_delete, post_save, pre_save
+from django.db.models.signals import m2m_changed, post_delete, post_save, pre_delete, pre_save
 from django.utils.timezone import now
-from eventyay.base.models import Room
+from eventyay.base.models import Event, Room, Team
 from eventyay.base.services.event import notify_event_change
 from eventyay.base.signals import periodic_task
 from eventyay.helpers.periodic import minimum_interval
@@ -75,7 +77,177 @@ from rest_framework.exceptions import ValidationError
 
 from .models import RoomInterpretation, VoxbentoOAuthGrant
 from .room_sync import ActiveSessionConflict, is_sync_paused
-from .tasks import _do_sync_single_room_to_voxbento, check_voxbento_connection, sync_single_room_to_voxbento
+from .tasks import (
+    _do_sync_single_room_to_voxbento,
+    check_voxbento_connection,
+    sync_single_room_to_voxbento,
+    sync_voxbento_event_organizers,
+)
+
+
+def _team_event_ids(team, can_change_event_settings=None, all_events=None) -> set[int]:
+    can_change = team.can_change_event_settings if can_change_event_settings is None else can_change_event_settings
+    if not can_change:
+        return set()
+
+    organizer_id = team.organizer_id
+    includes_all_events = team.all_events if all_events is None else all_events
+    events = Event._base_manager.filter(organizer_id=organizer_id)
+    if not includes_all_events:
+        events = events.filter(pk__in=team.limit_events.values("pk"))
+    return set(events.values_list("pk", flat=True))
+
+
+def _team_event_ids_for_ids(team_ids) -> set[int]:
+    event_ids = set()
+    teams = Team._base_manager.filter(pk__in=team_ids, can_change_event_settings=True).distinct()
+    for team in teams:
+        event_ids.update(_team_event_ids(team))
+    return event_ids
+
+
+def _queue_voxbento_organizer_sync(event_ids) -> None:
+    event_ids = set(event_ids)
+    if not event_ids:
+        return
+
+    grants = VoxbentoOAuthGrant.objects.filter(
+        event_id__in=event_ids,
+        is_disconnected=False,
+        needs_reauth=False,
+        event_provisioned=True,
+    ).select_related("event")
+    connected_event_ids = sorted(grant.event_id for grant in grants if PLUGIN_MODULE in grant.event.get_plugins())
+    for event_id in connected_event_ids:
+        transaction.on_commit(lambda event_id=event_id: sync_voxbento_event_organizers.delay(event_id))
+
+
+@receiver(pre_save, sender=Team, dispatch_uid="interpretation_team_pre_save")
+def team_pre_save(sender, instance, raw=False, update_fields=None, **kwargs):
+    instance.__dict__.pop("_interpretation_previous_event_ids", None)
+    if raw:
+        return
+    if not instance.pk:
+        return
+
+    previous = Team._base_manager.filter(pk=instance.pk).values("can_change_event_settings", "all_events").first()
+    if not previous:
+        return
+
+    changes_scope = update_fields is None or "all_events" in update_fields
+    changes_permission = update_fields is None or "can_change_event_settings" in update_fields
+    current_all_events = instance.all_events if changes_scope else previous["all_events"]
+    current_can_change = (
+        instance.can_change_event_settings if changes_permission else previous["can_change_event_settings"]
+    )
+    if previous["can_change_event_settings"] == current_can_change and previous["all_events"] == current_all_events:
+        return
+
+    instance._interpretation_previous_event_ids = _team_event_ids(
+        instance,
+        can_change_event_settings=previous["can_change_event_settings"],
+        all_events=previous["all_events"],
+    )
+
+
+@receiver(post_save, sender=Team, dispatch_uid="interpretation_team_post_save")
+def team_post_save(sender, instance, raw=False, **kwargs):
+    if raw:
+        return
+    previous_event_ids = getattr(instance, "_interpretation_previous_event_ids", None)
+    if previous_event_ids is None:
+        return
+
+    del instance._interpretation_previous_event_ids
+    current_team = Team._base_manager.get(pk=instance.pk)
+    _queue_voxbento_organizer_sync(previous_event_ids | _team_event_ids(current_team))
+
+
+@receiver(pre_delete, sender=Team, dispatch_uid="interpretation_team_pre_delete")
+def team_pre_delete(sender, instance, **kwargs):
+    instance._interpretation_deleted_event_ids = _team_event_ids(instance)
+
+
+@receiver(post_delete, sender=Team, dispatch_uid="interpretation_team_post_delete")
+def team_post_delete(sender, instance, **kwargs):
+    event_ids = instance.__dict__.pop("_interpretation_deleted_event_ids", set())
+    _queue_voxbento_organizer_sync(event_ids)
+
+
+@receiver(m2m_changed, sender=Team.members.through, dispatch_uid="interpretation_team_members_changed")
+def team_members_changed(sender, instance, action, reverse, pk_set, **kwargs):
+    if action == "pre_clear":
+        if reverse:
+            teams = Team._base_manager.filter(members=instance, can_change_event_settings=True)
+            instance._interpretation_member_clear_event_ids = _team_event_ids_for_ids(
+                teams.values_list("pk", flat=True)
+            )
+        else:
+            instance._interpretation_member_clear_event_ids = _team_event_ids(instance)
+        return
+
+    if action == "post_clear":
+        event_ids = getattr(instance, "_interpretation_member_clear_event_ids", set())
+        if hasattr(instance, "_interpretation_member_clear_event_ids"):
+            del instance._interpretation_member_clear_event_ids
+        _queue_voxbento_organizer_sync(event_ids)
+        return
+
+    if action in ("post_add", "post_remove"):
+        if not pk_set:
+            return
+        team_ids = pk_set if reverse else {instance.pk}
+        _queue_voxbento_organizer_sync(_team_event_ids_for_ids(team_ids or set()))
+
+
+@receiver(m2m_changed, sender=Team.limit_events.through, dispatch_uid="interpretation_team_limit_events_changed")
+def team_limit_events_changed(sender, instance, action, reverse, pk_set, **kwargs):
+    if action == "pre_clear":
+        if reverse:
+            teams = Team._base_manager.filter(
+                limit_events=instance,
+                organizer_id=instance.organizer_id,
+                can_change_event_settings=True,
+                all_events=False,
+            )
+            event_ids = {instance.pk} if teams.exists() else set()
+        elif instance.can_change_event_settings and not instance.all_events:
+            event_ids = _team_event_ids(instance)
+        else:
+            event_ids = set()
+        instance._interpretation_limit_events_clear_event_ids = event_ids
+        return
+
+    if action == "post_clear":
+        event_ids = getattr(instance, "_interpretation_limit_events_clear_event_ids", set())
+        if hasattr(instance, "_interpretation_limit_events_clear_event_ids"):
+            del instance._interpretation_limit_events_clear_event_ids
+        _queue_voxbento_organizer_sync(event_ids)
+        return
+
+    if action not in ("post_add", "post_remove"):
+        return
+    if not pk_set:
+        return
+
+    if reverse:
+        teams = Team._base_manager.filter(
+            pk__in=pk_set or set(),
+            organizer_id=instance.organizer_id,
+            can_change_event_settings=True,
+            all_events=False,
+        )
+        event_ids = {instance.pk} if teams.exists() else set()
+    elif instance.can_change_event_settings and not instance.all_events:
+        event_ids = set(
+            Event._base_manager.filter(
+                pk__in=pk_set or set(),
+                organizer_id=instance.organizer_id,
+            ).values_list("pk", flat=True)
+        )
+    else:
+        event_ids = set()
+    _queue_voxbento_organizer_sync(event_ids)
 
 
 def _raise_appropriate_exception(msg: str, event_id: int = None):
