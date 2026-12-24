@@ -26,6 +26,7 @@ def create_event(organizer, slug):
         slug=slug,
         date_from=timezone.now() + timedelta(days=30),
         currency="USD",
+        plugins="interpretation",
     )
 
 
