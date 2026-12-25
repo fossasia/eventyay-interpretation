@@ -153,10 +153,10 @@ def sync_voxbento_event_organizers(self, event_id: int) -> None:
             logger.error(f"VoxBento organizer sync failed with status {e.response.status_code}")
             return
         logger.warning(f"Could not sync VoxBento organizers for event {event_id}: {e}")
-        try:
-            self.retry(exc=e)
-        except MaxRetriesExceededError:
+        if self.request.retries >= self.max_retries:
             logger.error(f"Max retries exceeded syncing VoxBento organizers for event {event_id}")
+            raise e
+        self.retry(exc=e, countdown=10 * 2**self.request.retries)
 
 
 @shared_task(bind=True, max_retries=5, retry_backoff=True)

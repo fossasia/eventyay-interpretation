@@ -151,7 +151,7 @@ def test_all_events_changes_sync_union_of_previous_and_new_scope(
     assert {call.args[0] for call in organizer_sync.call_args_list} == {event.pk, other_event.pk}
 
 
-def test_forward_member_change_uses_current_team_scope(
+def test_forward_member_change_uses_persisted_team_scope(
     event, organizer, user, organizer_sync, django_capture_on_commit_callbacks
 ):
     other_event = create_event(organizer, "second-event")
@@ -164,11 +164,27 @@ def test_forward_member_change_uses_current_team_scope(
     with django_capture_on_commit_callbacks(execute=True):
         team.members.add(user)
 
-    assert {call.args[0] for call in organizer_sync.call_args_list} == {event.pk, other_event.pk}
+    assert {call.args[0] for call in organizer_sync.call_args_list} == {event.pk}
 
 
-def test_team_organizer_reassignment_syncs_old_and_new_organizers(
+def test_forward_limit_event_change_uses_persisted_team_scope(
     event, organizer, organizer_sync, django_capture_on_commit_callbacks
+):
+    other_event = create_event(organizer, "second-event")
+    team = create_team(organizer, all_events=False)
+    VoxbentoOAuthGrant.objects.create(event=event, access_token="token", event_provisioned=True)
+    VoxbentoOAuthGrant.objects.create(event=other_event, access_token="token", event_provisioned=True)
+    team.all_events = True
+
+    with django_capture_on_commit_callbacks(execute=True):
+        team.limit_events.add(event)
+
+    assert {call.args[0] for call in organizer_sync.call_args_list} == {event.pk}
+
+
+@pytest.mark.parametrize("update_fields", [["organizer"], ["organizer_id"]])
+def test_team_organizer_reassignment_syncs_old_and_new_organizers(
+    event, organizer, update_fields, organizer_sync, django_capture_on_commit_callbacks
 ):
     new_organizer = Organizer.objects.create(name="Second Organizer", slug="second-org")
     new_event = create_event(new_organizer, "second-organizer-event")
@@ -178,7 +194,7 @@ def test_team_organizer_reassignment_syncs_old_and_new_organizers(
     team.organizer = new_organizer
 
     with django_capture_on_commit_callbacks(execute=True):
-        team.save(update_fields=["organizer"])
+        team.save(update_fields=update_fields)
 
     assert {call.args[0] for call in organizer_sync.call_args_list} == {event.pk, new_event.pk}
 
@@ -375,14 +391,19 @@ def test_organizer_task_only_reuses_event_provisioning(event):
 )
 def test_organizer_task_retries_transient_errors(event, error):
     VoxbentoOAuthGrant.objects.create(event=event, access_token="token", event_provisioned=True)
+    task = tasks.sync_voxbento_event_organizers
+    task.push_request(retries=2)
 
-    with (
-        patch("interpretation.tasks.create_voxbento_event", side_effect=error),
-        patch.object(tasks.sync_voxbento_event_organizers, "retry") as retry,
-    ):
-        tasks.sync_voxbento_event_organizers.run(event.pk)
+    try:
+        with (
+            patch("interpretation.tasks.create_voxbento_event", side_effect=error),
+            patch.object(task, "retry") as retry,
+        ):
+            task.run(event.pk)
 
-    retry.assert_called_once_with(exc=error)
+        retry.assert_called_once_with(exc=error, countdown=40)
+    finally:
+        task.pop_request()
 
 
 def test_organizer_task_does_not_retry_non_retryable_http_errors(event):
@@ -423,18 +444,21 @@ def test_non_retryable_organizer_error_does_not_mark_provisioning_failed(event):
 def test_organizer_task_handles_retry_exhaustion(event):
     grant = VoxbentoOAuthGrant.objects.create(event=event, access_token="token", event_provisioned=True)
     error = requests.ConnectionError("connection failed")
+    task = tasks.sync_voxbento_event_organizers
+    task.push_request(retries=task.max_retries)
 
-    with (
-        patch("interpretation.tasks.create_voxbento_event", side_effect=error),
-        patch.object(
-            tasks.sync_voxbento_event_organizers,
-            "retry",
-            side_effect=tasks.MaxRetriesExceededError(),
-        ) as retry,
-    ):
-        tasks.sync_voxbento_event_organizers.run(event.pk)
+    try:
+        with (
+            patch("interpretation.tasks.create_voxbento_event", side_effect=error),
+            patch.object(task, "retry") as retry,
+            pytest.raises(requests.ConnectionError, match="connection failed"),
+        ):
+            task.run(event.pk)
 
-    retry.assert_called_once_with(exc=error)
+        retry.assert_not_called()
+    finally:
+        task.pop_request()
+
     grant.refresh_from_db()
     assert not grant.event_provisioning_failed
     assert not grant.webhook_subscription_failed

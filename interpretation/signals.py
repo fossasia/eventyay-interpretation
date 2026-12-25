@@ -154,7 +154,7 @@ def team_pre_save(sender, instance, raw=False, update_fields=None, **kwargs):
 
     changes_scope = update_fields is None or "all_events" in update_fields
     changes_permission = update_fields is None or "can_change_event_settings" in update_fields
-    changes_organizer = update_fields is None or "organizer" in update_fields
+    changes_organizer = update_fields is None or bool({"organizer", "organizer_id"} & update_fields)
     current_all_events = instance.all_events if changes_scope else previous["all_events"]
     current_can_change = (
         instance.can_change_event_settings if changes_permission else previous["can_change_event_settings"]
@@ -224,7 +224,7 @@ def team_members_changed(sender, instance, action, reverse, pk_set, **kwargs):
         if reverse:
             _queue_voxbento_organizer_sync(_team_event_ids_for_ids(pk_set))
         else:
-            _queue_voxbento_organizer_sync(_team_event_ids(instance))
+            _queue_voxbento_organizer_sync(_team_event_ids_for_ids({instance.pk}))
 
 
 @receiver(m2m_changed, sender=Team.limit_events.through, dispatch_uid="interpretation_team_limit_events_changed")
@@ -265,15 +265,17 @@ def team_limit_events_changed(sender, instance, action, reverse, pk_set, **kwarg
             all_events=False,
         )
         event_ids = {instance.pk} if teams.exists() else set()
-    elif instance.can_change_event_settings and not instance.all_events:
-        event_ids = set(
-            Event._base_manager.filter(
-                pk__in=pk_set or set(),
-                organizer_id=instance.organizer_id,
-            ).values_list("pk", flat=True)
-        )
     else:
-        event_ids = set()
+        team = Team._base_manager.get(pk=instance.pk)
+        if team.can_change_event_settings and not team.all_events:
+            event_ids = set(
+                Event._base_manager.filter(
+                    pk__in=pk_set,
+                    organizer_id=team.organizer_id,
+                ).values_list("pk", flat=True)
+            )
+        else:
+            event_ids = set()
     _queue_voxbento_organizer_sync(event_ids)
 
 
