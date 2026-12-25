@@ -7,8 +7,9 @@ import pytest
 import redis
 import requests
 from django.contrib.auth import get_user_model
+from django.db import transaction
 from django.utils import timezone
-from eventyay.base.models import Event, Team
+from eventyay.base.models import Event, Organizer, Team
 
 from interpretation import tasks
 from interpretation.backends.voxbento_api import create_voxbento_event
@@ -78,6 +79,7 @@ def test_member_changes_queue_after_commit(event, team, user, organizer_sync, dj
                 manager.remove(member)
             else:
                 manager.clear()
+            organizer_sync.assert_not_called()
 
         organizer_sync.assert_called_once_with(event.pk)
 
@@ -99,6 +101,7 @@ def test_member_changes_queue_after_commit(event, team, user, organizer_sync, dj
                 reverse_members.remove(team)
             else:
                 reverse_members.clear()
+            organizer_sync.assert_not_called()
 
         organizer_sync.assert_called_once_with(event.pk)
 
@@ -146,6 +149,38 @@ def test_all_events_changes_sync_union_of_previous_and_new_scope(
         team.save(update_fields=["all_events"])
 
     assert {call.args[0] for call in organizer_sync.call_args_list} == {event.pk, other_event.pk}
+
+
+def test_forward_member_change_uses_current_team_scope(
+    event, organizer, user, organizer_sync, django_capture_on_commit_callbacks
+):
+    other_event = create_event(organizer, "second-event")
+    team = create_team(organizer, all_events=False)
+    team.limit_events.add(event)
+    VoxbentoOAuthGrant.objects.create(event=event, access_token="token", event_provisioned=True)
+    VoxbentoOAuthGrant.objects.create(event=other_event, access_token="token", event_provisioned=True)
+    team.all_events = True
+
+    with django_capture_on_commit_callbacks(execute=True):
+        team.members.add(user)
+
+    assert {call.args[0] for call in organizer_sync.call_args_list} == {event.pk, other_event.pk}
+
+
+def test_team_organizer_reassignment_syncs_old_and_new_organizers(
+    event, organizer, organizer_sync, django_capture_on_commit_callbacks
+):
+    new_organizer = Organizer.objects.create(name="Second Organizer", slug="second-org")
+    new_event = create_event(new_organizer, "second-organizer-event")
+    team = create_team(organizer)
+    VoxbentoOAuthGrant.objects.create(event=event, access_token="token", event_provisioned=True)
+    VoxbentoOAuthGrant.objects.create(event=new_event, access_token="token", event_provisioned=True)
+    team.organizer = new_organizer
+
+    with django_capture_on_commit_callbacks(execute=True):
+        team.save(update_fields=["organizer"])
+
+    assert {call.args[0] for call in organizer_sync.call_args_list} == {event.pk, new_event.pk}
 
 
 @pytest.mark.parametrize(
@@ -249,6 +284,20 @@ def test_unprovisioned_grants_are_skipped_by_signal_and_task(
     provision.assert_not_called()
 
 
+def test_broker_error_does_not_abort_commit_callbacks(event, team, organizer_sync, django_capture_on_commit_callbacks):
+    VoxbentoOAuthGrant.objects.create(event=event, access_token="token", event_provisioned=True)
+    organizer_sync.side_effect = RuntimeError("broker unavailable")
+    subsequent_callback = Mock()
+    new_member = create_user("broker-test@example.com")
+
+    with django_capture_on_commit_callbacks(execute=True):
+        team.members.add(new_member)
+        transaction.on_commit(subsequent_callback)
+
+    organizer_sync.assert_called_once_with(event.pk)
+    subsequent_callback.assert_called_once_with()
+
+
 def test_inactive_plugin_events_are_not_queued(
     event, organizer, user, organizer_sync, django_capture_on_commit_callbacks
 ):
@@ -263,6 +312,44 @@ def test_inactive_plugin_events_are_not_queued(
     organizer_sync.assert_not_called()
 
 
+def test_disabled_interpretation_events_are_not_queued(
+    event, organizer, user, organizer_sync, django_capture_on_commit_callbacks
+):
+    team = create_team(organizer)
+    VoxbentoOAuthGrant.objects.create(event=event, access_token="token", event_provisioned=True)
+
+    with (
+        patch("interpretation.signals.is_interpretation_enabled", return_value=False),
+        django_capture_on_commit_callbacks(execute=True),
+    ):
+        team.members.add(user)
+
+    organizer_sync.assert_not_called()
+
+
+def test_organizer_task_skips_when_plugin_is_inactive(event):
+    VoxbentoOAuthGrant.objects.create(event=event, access_token="token", event_provisioned=True)
+    event.plugins = ""
+    event.save(update_fields=["plugins"])
+
+    with patch("interpretation.tasks.create_voxbento_event") as provision:
+        tasks.sync_voxbento_event_organizers.run(event.pk)
+
+    provision.assert_not_called()
+
+
+def test_organizer_task_skips_when_interpretation_is_disabled(event):
+    VoxbentoOAuthGrant.objects.create(event=event, access_token="token", event_provisioned=True)
+
+    with (
+        patch("interpretation.tasks.is_interpretation_enabled", return_value=False),
+        patch("interpretation.tasks.create_voxbento_event") as provision,
+    ):
+        tasks.sync_voxbento_event_organizers.run(event.pk)
+
+    provision.assert_not_called()
+
+
 def test_organizer_task_only_reuses_event_provisioning(event):
     VoxbentoOAuthGrant.objects.create(event=event, access_token="token", event_provisioned=True)
 
@@ -273,7 +360,7 @@ def test_organizer_task_only_reuses_event_provisioning(event):
     ):
         tasks.sync_voxbento_event_organizers.run(event.pk)
 
-    provision.assert_called_once_with(event)
+    provision.assert_called_once_with(event, mark_provisioning_failed=False)
     subscribe.assert_not_called()
     sync_rooms.assert_not_called()
 
@@ -311,8 +398,30 @@ def test_organizer_task_does_not_retry_non_retryable_http_errors(event):
     retry.assert_not_called()
 
 
+def test_non_retryable_organizer_error_does_not_mark_provisioning_failed(event):
+    grant = VoxbentoOAuthGrant.objects.create(event=event, access_token="token", event_provisioned=True)
+    response = Mock(status_code=400)
+    response.raise_for_status.side_effect = requests.HTTPError(response=response)
+
+    with (
+        patch(
+            "interpretation.backends.voxbento_api.get_voxbento_base_url",
+            return_value="https://voxbento.test",
+        ),
+        patch("interpretation.backends.voxbento_api.get_valid_access_token", return_value="access-token"),
+        patch("interpretation.backends.voxbento_api.requests.post", return_value=response),
+        patch.object(tasks.sync_voxbento_event_organizers, "retry") as retry,
+    ):
+        tasks.sync_voxbento_event_organizers.run(event.pk)
+
+    grant.refresh_from_db()
+    assert grant.event_provisioned
+    assert not grant.event_provisioning_failed
+    retry.assert_not_called()
+
+
 def test_organizer_task_handles_retry_exhaustion(event):
-    VoxbentoOAuthGrant.objects.create(event=event, access_token="token", event_provisioned=True)
+    grant = VoxbentoOAuthGrant.objects.create(event=event, access_token="token", event_provisioned=True)
     error = requests.ConnectionError("connection failed")
 
     with (
@@ -326,6 +435,9 @@ def test_organizer_task_handles_retry_exhaustion(event):
         tasks.sync_voxbento_event_organizers.run(event.pk)
 
     retry.assert_called_once_with(exc=error)
+    grant.refresh_from_db()
+    assert not grant.event_provisioning_failed
+    assert not grant.webhook_subscription_failed
 
 
 def test_provisioning_sends_deduplicated_active_team_emails(event, team, user):

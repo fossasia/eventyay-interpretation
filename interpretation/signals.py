@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from django.dispatch import receiver
 from django.utils.translation import gettext_lazy as _
 from eventyay.base.settings import settings_hierarkey
@@ -11,6 +13,7 @@ from .backends.voxbento_credentials import (
 from .settings import SETTING_IS_ENABLED, SETTING_USE_PLUGIN_STREAMS, is_interpretation_enabled
 
 PLUGIN_MODULE = "interpretation"
+logger = logging.getLogger(__name__)
 
 settings_hierarkey.add_default(SETTING_IS_ENABLED, True, bool)
 settings_hierarkey.add_default(SETTING_USE_PLUGIN_STREAMS, False, bool)
@@ -85,12 +88,12 @@ from .tasks import (
 )
 
 
-def _team_event_ids(team, can_change_event_settings=None, all_events=None) -> set[int]:
+def _team_event_ids(team, can_change_event_settings=None, all_events=None, organizer_id=None) -> set[int]:
     can_change = team.can_change_event_settings if can_change_event_settings is None else can_change_event_settings
     if not can_change:
         return set()
 
-    organizer_id = team.organizer_id
+    organizer_id = team.organizer_id if organizer_id is None else organizer_id
     includes_all_events = team.all_events if all_events is None else all_events
     events = Event._base_manager.filter(organizer_id=organizer_id)
     if not includes_all_events:
@@ -117,9 +120,20 @@ def _queue_voxbento_organizer_sync(event_ids) -> None:
         needs_reauth=False,
         event_provisioned=True,
     ).select_related("event")
-    connected_event_ids = sorted(grant.event_id for grant in grants if PLUGIN_MODULE in grant.event.get_plugins())
+    connected_event_ids = sorted(
+        grant.event_id
+        for grant in grants
+        if PLUGIN_MODULE in grant.event.get_plugins() and is_interpretation_enabled(grant.event)
+    )
     for event_id in connected_event_ids:
-        transaction.on_commit(lambda event_id=event_id: sync_voxbento_event_organizers.delay(event_id))
+        transaction.on_commit(lambda event_id=event_id: _enqueue_voxbento_organizer_sync(event_id))
+
+
+def _enqueue_voxbento_organizer_sync(event_id: int) -> None:
+    try:
+        sync_voxbento_event_organizers.delay(event_id)
+    except Exception:
+        logger.exception("Could not queue VoxBento organizer sync for event %s", event_id)
 
 
 @receiver(pre_save, sender=Team, dispatch_uid="interpretation_team_pre_save")
@@ -130,23 +144,34 @@ def team_pre_save(sender, instance, raw=False, update_fields=None, **kwargs):
     if not instance.pk:
         return
 
-    previous = Team._base_manager.filter(pk=instance.pk).values("can_change_event_settings", "all_events").first()
+    previous = (
+        Team._base_manager.filter(pk=instance.pk)
+        .values("can_change_event_settings", "all_events", "organizer_id")
+        .first()
+    )
     if not previous:
         return
 
     changes_scope = update_fields is None or "all_events" in update_fields
     changes_permission = update_fields is None or "can_change_event_settings" in update_fields
+    changes_organizer = update_fields is None or "organizer" in update_fields
     current_all_events = instance.all_events if changes_scope else previous["all_events"]
     current_can_change = (
         instance.can_change_event_settings if changes_permission else previous["can_change_event_settings"]
     )
-    if previous["can_change_event_settings"] == current_can_change and previous["all_events"] == current_all_events:
+    current_organizer_id = instance.organizer_id if changes_organizer else previous["organizer_id"]
+    if (
+        previous["can_change_event_settings"] == current_can_change
+        and previous["all_events"] == current_all_events
+        and previous["organizer_id"] == current_organizer_id
+    ):
         return
 
     instance._interpretation_previous_event_ids = _team_event_ids(
         instance,
         can_change_event_settings=previous["can_change_event_settings"],
         all_events=previous["all_events"],
+        organizer_id=previous["organizer_id"],
     )
 
 
@@ -196,8 +221,10 @@ def team_members_changed(sender, instance, action, reverse, pk_set, **kwargs):
     if action in ("post_add", "post_remove"):
         if not pk_set:
             return
-        team_ids = pk_set if reverse else {instance.pk}
-        _queue_voxbento_organizer_sync(_team_event_ids_for_ids(team_ids or set()))
+        if reverse:
+            _queue_voxbento_organizer_sync(_team_event_ids_for_ids(pk_set))
+        else:
+            _queue_voxbento_organizer_sync(_team_event_ids(instance))
 
 
 @receiver(m2m_changed, sender=Team.limit_events.through, dispatch_uid="interpretation_team_limit_events_changed")

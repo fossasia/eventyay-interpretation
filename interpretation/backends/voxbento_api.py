@@ -192,7 +192,7 @@ def is_webhook_subscription_healthy(event: Event) -> bool:
     )
 
 
-def create_voxbento_event(event: Event) -> None:
+def create_voxbento_event(event: Event, *, mark_provisioning_failed: bool = True) -> None:
     """
     Auto-provisions the event in VoxBento via POST /api/v1/events/
     """
@@ -248,7 +248,7 @@ def create_voxbento_event(event: Event) -> None:
         resp.raise_for_status()
     except requests.RequestException as e:
         logger.error("Failed to provision VoxBento event %s: %s", event.id, e)
-        if resp.status_code < 500 and resp.status_code not in (408, 429):
+        if mark_provisioning_failed and resp.status_code < 500 and resp.status_code not in (408, 429):
             grant.event_provisioning_failed = True
             grant.save(update_fields=["event_provisioning_failed"])
         raise
