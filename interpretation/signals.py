@@ -266,7 +266,9 @@ def team_limit_events_changed(sender, instance, action, reverse, pk_set, **kwarg
         )
         event_ids = {instance.pk} if teams.exists() else set()
     else:
-        team = Team._base_manager.get(pk=instance.pk)
+        team = Team._base_manager.filter(pk=instance.pk).first()
+        if team is None:
+            return
         if team.can_change_event_settings and not team.all_events:
             event_ids = set(
                 Event._base_manager.filter(
