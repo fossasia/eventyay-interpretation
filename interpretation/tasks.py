@@ -15,6 +15,9 @@ from .backends.voxbento_api import (
     subscribe_to_voxbento_webhooks,
 )
 from .room_sync import ActiveSessionConflict, is_connection_ended, link_new_room, mark_disconnected, sync_room
+from .settings import is_interpretation_enabled
+
+PLUGIN_MODULE = "interpretation"
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +124,39 @@ def sync_voxbento_connection(self, event_id: int) -> None:
     except (requests.RequestException, redis.exceptions.LockError) as e:
         logger.warning(f"Transient error syncing VoxBento connection for event {event_id}: {e}")
         _retry_connection(self, e, event_id)
+
+
+@shared_task(bind=True, max_retries=5, retry_backoff=True)
+def sync_voxbento_event_organizers(self, event_id: int) -> None:
+    """Re-send the Eventyay organizer team without re-subscribing webhooks or syncing rooms."""
+    try:
+        event = Event._base_manager.get(pk=event_id)
+    except Event.DoesNotExist:
+        logger.warning(f"Event {event_id} does not exist. Cannot sync VoxBento organizers.")
+        return
+
+    grant = getattr(event, "voxbento_oauth_grant", None)
+    if not grant or grant.is_disconnected or grant.needs_reauth or not grant.event_provisioned:
+        return
+    if PLUGIN_MODULE not in event.get_plugins() or not is_interpretation_enabled(event):
+        return
+
+    try:
+        create_voxbento_event(event, mark_provisioning_failed=False)
+    except (requests.RequestException, redis.exceptions.LockError) as e:
+        if (
+            isinstance(e, requests.HTTPError)
+            and e.response is not None
+            and e.response.status_code < 500
+            and e.response.status_code not in (408, 429)
+        ):
+            logger.error(f"VoxBento organizer sync failed with status {e.response.status_code}")
+            return
+        logger.warning(f"Could not sync VoxBento organizers for event {event_id}: {e}")
+        if self.request.retries >= self.max_retries:
+            logger.error(f"Max retries exceeded syncing VoxBento organizers for event {event_id}")
+            raise e
+        self.retry(exc=e, countdown=10 * 2**self.request.retries)
 
 
 @shared_task(bind=True, max_retries=5, retry_backoff=True)
