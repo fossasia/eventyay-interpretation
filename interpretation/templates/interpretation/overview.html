@@ -166,7 +166,7 @@
                                     <i class="fa fa-play"></i> {% trans "Test connection" %}
                                 </button>
 
-                                {% if backend.id == "voxbento" %}
+                                {% if entry.id == "voxbento" %}
                                 <a href="{% url 'plugins:interpretation:oauth_connect' organizer=request.event.organizer.slug event=request.event.slug %}"
                                    target="voxbento_oauth"
                                    class="btn btn-default js-voxbento-popup"
