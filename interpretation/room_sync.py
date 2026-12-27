@@ -263,7 +263,7 @@ def _save(
         if voxbento_room_id and uses_voxbento:
             config = {**(row.backend_config or {}), "voxbento_room_id": voxbento_room_id}
             changes.update({"backend_session_id": voxbento_room_id, "backend_config": config})
-        changes["voxbento_state"] = {"synced": agreed}
+        changes["voxbento_state"] = {"synced": agreed, "plugin_streams": plugin_streams}
         changes = {key: value for key, value in changes.items() if getattr(row, key) != value}
         if changes:
             RoomInterpretation.objects.filter(pk=row.pk).update(**changes)
@@ -454,7 +454,11 @@ def sync_room(event: Event, room: Room, being_saved: bool = False) -> bool:
             merged = dict(local)
         else:
             theirs = _without_own_echo(remote, sent, synced) if synced and sent else remote
-            merged = merge(local, theirs, synced)
+            baseline = synced
+            if synced and saved.get("plugin_streams", plugin_streams) != plugin_streams:
+                # The languages were agreed for the other list, so one missing from this list was not removed.
+                baseline = {**synced, "target_languages": []}
+            merged = merge(local, theirs, baseline)
             if not plugin_streams:
                 merged["target_languages"] = local["target_languages"]
         # Only the room itself tells whether it is live, not the answer to a change. Older versions don't say it.

@@ -354,6 +354,33 @@ def test_languages_from_the_video_room_settings_are_only_sent(event, room, grant
     assert in_voxbento(voxbento, room)["target_languages"] == ["fr"]
 
 
+def test_switching_to_plugin_streams_keeps_the_languages(event, room, grant, voxbento, organizer_client, dashboard_url):
+    event.settings.set(SETTING_USE_PLUGIN_STREAMS, False)
+    room.module_config = [{"type": "livestream.native", "config": {"languageUrls": [{"language": "French"}]}}]
+    room.save()
+    assert in_voxbento(voxbento, room)["target_languages"] == ["fr"]
+
+    # What the "Show the VoxBento languages" button on the dashboard posts.
+    organizer_client.post(
+        dashboard_url,
+        {
+            "interpretation-interpretation_is_enabled": "on",
+            "interpretation-interpretation_use_plugin_streams": "on",
+            "interpretation_event_settings_save": "1",
+        },
+    )
+    sync(room)
+
+    assert in_voxbento(voxbento, room)["target_languages"] == ["fr"]
+    interpretation = interpretation_of(room)
+    assert interpretation.target_languages == ["fr"]
+    assert interpretation.language_streams == [{"language": "French", "youtube_id": "https://vb/fr/whep"}]
+
+    # From here on the plugin's list counts, so removing a language there removes it in VoxBento.
+    enable(room)
+    assert in_voxbento(voxbento, room)["target_languages"] == []
+
+
 def test_a_revoked_connection_asks_to_connect_again(synced_room, voxbento, grant):
     voxbento.token_valid = False
     synced_room.save()
