@@ -291,7 +291,12 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
 
             try:
                 binding_conflict = False
-                lock_key = f"voxbento:oauth:event:{event.id}"
+                existing_grant_id = VoxbentoOAuthGrant.objects.filter(event=event).values_list("id", flat=True).first()
+                lock_key = (
+                    f"voxbento:refresh:{existing_grant_id}"
+                    if existing_grant_id is not None
+                    else f"voxbento:oauth:event:{event.id}"
+                )
                 try:
                     with _get_cache_lock(lock_key, timeout=10, blocking_timeout=32):
                         with transaction.atomic():
