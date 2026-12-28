@@ -23,10 +23,12 @@ from eventyay.base.models import Event
 from eventyay.base.settings import GlobalSettingsObject
 from eventyay.control.permissions import EventPermissionRequiredMixin
 
-from .backends.voxbento_api import generate_voxbento_event_slug, get_voxbento_event_slug
-from .backends.voxbento_credentials import get_voxbento_base_url
+from interpretation.backends.voxbento_api import generate_voxbento_event_slug, get_voxbento_event_slug
+
+from .backends.voxbento_credentials import get_voxbento_base_url, get_voxbento_server_url
 from .backends.voxbento_oauth import _get_cache_lock
 from .models import VoxbentoOAuthGrant
+from .settings import use_plugin_streams_after_connect
 from .tasks import sync_voxbento_connection
 
 logger = logging.getLogger(__name__)
@@ -241,7 +243,7 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
         redirect_uri = redirect_uri.split("?")[0]  # Strip automatically appended ?event= kwargs
 
         try:
-            voxbento_base = get_voxbento_base_url(event)
+            voxbento_base = get_voxbento_server_url(event)
         except Exception as e:
             msg = str(e)
             messages.error(request, msg)
@@ -252,11 +254,8 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
             messages.error(request, msg)
             return self._popup_response(dashboard_url, success=False, error_message=msg)
 
-        old_access_token = None
-        old_webhook_id = None
         grant_saved = False
         unpersisted_access_token = None
-
         try:
             resp = requests.post(
                 f"{voxbento_base}/oauth/token",
@@ -286,15 +285,15 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
                 "expires_at": expires_at,
                 "needs_reauth": False,
                 "is_disconnected": False,
+                # Makes the sync subscribe again. The old secret stays valid until the sync saves the new one.
                 "webhook_subscription_id": None,
-                "webhook_secret_key": None,
             }
 
             try:
                 binding_conflict = False
                 lock_key = f"voxbento:oauth:event:{event.id}"
                 try:
-                    with _get_cache_lock(lock_key, timeout=10, blocking_timeout=12):
+                    with _get_cache_lock(lock_key, timeout=10, blocking_timeout=32):
                         with transaction.atomic():
                             Event.objects.select_for_update().only("pk").get(pk=event.pk)
                             existing_grant = VoxbentoOAuthGrant.objects.select_for_update().filter(event=event).first()
@@ -304,8 +303,6 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
                             if established_slug and established_slug != voxbento_event_slug:
                                 binding_conflict = True
                             else:
-                                old_access_token = existing_grant.access_token if existing_grant else None
-                                old_webhook_id = existing_grant.webhook_subscription_id if existing_grant else None
                                 VoxbentoOAuthGrant.objects.update_or_create(
                                     event=event,
                                     defaults=defaults,
@@ -328,8 +325,6 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
                     if established_slug != voxbento_event_slug:
                         binding_conflict = True
                     else:
-                        old_access_token = grant.access_token
-                        old_webhook_id = grant.webhook_subscription_id
                         for k, v in defaults.items():
                             setattr(grant, k, v)
                         grant.save()
@@ -341,22 +336,10 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
                 messages.error(request, msg)
                 return self._popup_response(dashboard_url, success=False, error_message=msg)
 
+            # Keep the old webhook: VoxBento hands it back for the same URL, and other events may share it.
+            use_plugin_streams_after_connect(event)
             transaction.on_commit(lambda: sync_voxbento_connection.delay(event.id))
             messages.success(request, _("Successfully connected to VoxBento!"))
-
-            if old_webhook_id and old_access_token:
-                try:
-                    headers = {"Authorization": f"Bearer {old_access_token}"}
-                    delete_url = f"{voxbento_base.rstrip('/')}/api/v1/webhooks/{old_webhook_id}"
-                    del_resp = requests.delete(delete_url, headers=headers, timeout=(3.0, 5.0))
-                    if del_resp.status_code not in (204, 404):
-                        logger.warning(
-                            "Failed to delete old webhook during reconnect for event %s: %s",
-                            event.slug,
-                            del_resp.status_code,
-                        )
-                except requests.exceptions.RequestException as e:
-                    logger.warning(f"Failed to delete old webhook during reconnect for event {event.slug}: {e}")
 
         except Exception as e:
             if unpersisted_access_token and not grant_saved:

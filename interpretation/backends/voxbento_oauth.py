@@ -7,7 +7,7 @@ from django.core.cache import cache
 from django.utils import timezone
 
 from ..models import VoxbentoOAuthGrant
-from .voxbento_credentials import get_voxbento_base_url
+from .voxbento_credentials import get_voxbento_server_url
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +41,7 @@ def call_voxbento_refresh(refresh_token, base_url):
                 "client_secret": client_secret,
                 "refresh_token": refresh_token,
             },
-            timeout=5.0,
+            timeout=(5.0, 15.0),
         )
     except requests.RequestException as e:
         logger.warning(f"Network error refreshing VoxBento token: {e}")
@@ -82,7 +82,7 @@ def get_valid_access_token(grant_id):
 
     lock_key = f"voxbento:refresh:{grant_id}"
     try:
-        with _get_cache_lock(lock_key):
+        with _get_cache_lock(lock_key, timeout=30, blocking_timeout=25):
             grant.refresh_from_db()
 
             # Re-check after acquiring lock
@@ -92,7 +92,7 @@ def get_valid_access_token(grant_id):
             if grant.expires_at and grant.expires_at > timezone.now() + timedelta(seconds=60):
                 return grant.access_token
 
-            base_url = get_voxbento_base_url(grant.event)
+            base_url = get_voxbento_server_url(grant.event)
             if not base_url:
                 raise VoxbentoReauthorizationRequired("VoxBento base URL is not configured")
 

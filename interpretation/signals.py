@@ -60,16 +60,22 @@ def register_voxbento_global_settings(sender, **kwargs):
 
 import inspect
 import threading
+from datetime import timedelta
 
 from asgiref.sync import async_to_sync
 from django.db import transaction
+from django.db.models import Q
 from django.db.models.signals import post_delete, post_save, pre_save
+from django.utils.timezone import now
 from eventyay.base.models import Room
 from eventyay.base.services.event import notify_event_change
+from eventyay.base.signals import periodic_task
+from eventyay.helpers.periodic import minimum_interval
 from rest_framework.exceptions import ValidationError
 
-from .models import RoomInterpretation
-from .tasks import ActiveSessionConflict, _do_sync_single_room_to_voxbento, sync_single_room_to_voxbento
+from .models import RoomInterpretation, VoxbentoOAuthGrant
+from .room_sync import ActiveSessionConflict, is_sync_paused
+from .tasks import _do_sync_single_room_to_voxbento, check_voxbento_connection, sync_single_room_to_voxbento
 
 
 def _raise_appropriate_exception(msg: str, event_id: int = None):
@@ -90,96 +96,75 @@ def _raise_appropriate_exception(msg: str, event_id: int = None):
     raise ValidationError({"module_config": [short_msg]})
 
 
+def _sync_now(room, being_saved: bool = False) -> None:
+    """Sync while the organizer waits, so that a refused change can be shown. Try again later if VoxBento is down."""
+    room_id, event_id = room.pk, room.event_id
+    try:
+        needs_retry = _do_sync_single_room_to_voxbento(
+            room_id, event_id, "upsert", room_being_saved=room if being_saved else None
+        )
+    except ActiveSessionConflict as e:
+        _raise_appropriate_exception(str(e), event_id)
+    if needs_retry:
+        transaction.on_commit(lambda: sync_single_room_to_voxbento.delay(room_id, event_id, "upsert"))
+
+
 @receiver(post_save, sender=RoomInterpretation, dispatch_uid="interpretation_room_interp_post_save")
 def room_interpretation_post_save(sender, instance, created, **kwargs):
-    if PLUGIN_MODULE not in instance.room.event.get_plugins():
+    if is_sync_paused() or PLUGIN_MODULE not in instance.room.event.get_plugins():
         return
     if not is_interpretation_enabled(instance.room.event):
         return
-
-    from interpretation.backends.voxbento_oauth import VoxbentoReauthorizationRequired
-
-    needs_retry = False
-    try:
-        needs_retry = _do_sync_single_room_to_voxbento(
-            instance.room.id,
-            instance.room.event_id,
-            "upsert",
-            room_instance=instance.room,
-            old_module_config=None,  # RoomInterpretation changes are additive; no removal guard needed
-        )
-    except ActiveSessionConflict as e:
-        _raise_appropriate_exception(str(e), instance.room.event_id)
-    except VoxbentoReauthorizationRequired:
-        _raise_appropriate_exception(
-            "VoxBento authorization expired. Please reconnect your account in settings.", instance.room.event_id
-        )
-
-    if needs_retry:
-        transaction.on_commit(
-            lambda: sync_single_room_to_voxbento.delay(instance.room.id, instance.room.event_id, "upsert")
-        )
+    _sync_now(instance.room)
+    # The sync may have taken over changes from VoxBento. Callers show this instance or save it again.
+    instance.refresh_from_db()
 
 
 @receiver(pre_save, sender=Room, dispatch_uid="interpretation_room_pre_save")
 def room_pre_save(sender, instance, **kwargs):
-    if PLUGIN_MODULE not in instance.event.get_plugins():
+    instance._was_deleted = False
+    if is_sync_paused() or not instance.pk:
+        # New rooms are handled in post_save
         return
-    if not is_interpretation_enabled(instance.event):
+    if PLUGIN_MODULE not in instance.event.get_plugins() or not is_interpretation_enabled(instance.event):
         return
-
-    # Fetch the CURRENT (pre-save) DB state so we can detect which languages
-    # are being removed. For new rooms (no PK yet), there is no old state.
-    old_module_config = None
-    if instance.pk:
-        try:
-            old_module_config = Room.objects.filter(pk=instance.pk).values_list("module_config", flat=True).first()
-        except Exception:
-            old_module_config = None
-
-    from interpretation.backends.voxbento_oauth import VoxbentoReauthorizationRequired
-
-    if not instance.pk:
-        # Handled in post_save
-        return
-
-    needs_retry = False
-    try:
-        needs_retry = _do_sync_single_room_to_voxbento(
-            instance.id,
-            instance.event_id,
-            "upsert",
-            room_instance=instance,
-            old_module_config=old_module_config,
-        )
-    except ActiveSessionConflict as e:
-        _raise_appropriate_exception(str(e), instance.event_id)
-    except VoxbentoReauthorizationRequired:
-        _raise_appropriate_exception(
-            "VoxBento authorization expired. Please reconnect your account in settings.", instance.event_id
-        )
-
-    if needs_retry:
-        transaction.on_commit(lambda: sync_single_room_to_voxbento.delay(instance.id, instance.event_id, "upsert"))
+    instance._was_deleted = Room.objects.filter(pk=instance.pk, deleted=True).exists()
+    if not instance.deleted and not instance._was_deleted:
+        _sync_now(instance, being_saved=True)
 
 
 @receiver(post_save, sender=Room, dispatch_uid="interpretation_room_post_save")
 def room_post_save(sender, instance, created, **kwargs):
-    if not created:
+    was_deleted = getattr(instance, "_was_deleted", False)
+    if is_sync_paused() or not (created or instance.deleted != was_deleted):
         return
-    if PLUGIN_MODULE not in instance.event.get_plugins():
-        return
-    if not is_interpretation_enabled(instance.event):
+    if PLUGIN_MODULE not in instance.event.get_plugins() or not is_interpretation_enabled(instance.event):
         return
 
-    transaction.on_commit(lambda: sync_single_room_to_voxbento.delay(instance.id, instance.event_id, "upsert"))
+    room_id, event_id = instance.pk, instance.event_id
+    action = "delete" if instance.deleted else "upsert"
+    if instance.deleted:
+        RoomInterpretation.objects.filter(room_id=room_id).update(voxbento_state={})
+    transaction.on_commit(lambda: sync_single_room_to_voxbento.delay(room_id, event_id, action))
 
 
 @receiver(post_delete, sender=Room, dispatch_uid="interpretation_room_post_delete")
 def room_post_delete(sender, instance, **kwargs):
-    if PLUGIN_MODULE not in instance.event.get_plugins():
+    if is_sync_paused() or PLUGIN_MODULE not in instance.event.get_plugins():
         return
 
     room_id = instance.id
     event_id = instance.event_id
     transaction.on_commit(lambda: sync_single_room_to_voxbento.delay(room_id, event_id, "delete"))
+
+
+@receiver(periodic_task, dispatch_uid="interpretation_check_voxbento_connections")
+@minimum_interval(minutes_after_success=10)
+def check_voxbento_connections(sender, **kwargs):
+    """Find changes whose webhook got lost, for example while eventyay was down."""
+    yesterday = now() - timedelta(days=1)
+    grants = VoxbentoOAuthGrant.objects.filter(is_disconnected=False, needs_reauth=False, event_provisioned=True)
+    current = grants.filter(Q(event__date_to__gte=yesterday) | Q(event__date_to=None, event__date_from__gte=yesterday))
+    for grant in current.select_related("event"):
+        if PLUGIN_MODULE in grant.event.get_plugins() and is_interpretation_enabled(grant.event):
+            check_voxbento_connection.delay(grant.event_id)

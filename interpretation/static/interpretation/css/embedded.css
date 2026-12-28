@@ -1,80 +1,211 @@
-/* CSS for embedded interpretation views inside the Vue SPA */
+/* Embedded interpretation views inside the Video SPA */
 
-/* Hide global eventyay navigation when embedded or used in video SPA context */
-html.embedded-view #wrapper > nav.navbar { display: none !important; }
-html.embedded-view #wrapper > .navbar-default.sidebar { display: none !important; }
-
-/* Reset wrappers but KEEP horizontal padding to prevent Bootstrap .row horizontal scrolling */
-html.embedded-view #wrapper { padding-top: 0 !important; margin-top: 0 !important; }
-html.embedded-view #page-wrapper { margin: 0 !important; padding: 0 !important; border-left: none !important; }
-#page-wrapper > .container-fluid { margin-top: 0 !important; padding-top: 5px !important; padding-left: 15px !important; padding-right: 15px !important; }
-
-html.embedded-view #page-wrapper > html.embedded-view footer { display: none !important; }
-html.embedded-view footer { display: none !important; }
-
-/* Remove padding/margin from body and html if any, and force white background so there's no grey box at the bottom */
-html, body, #wrapper, #page-wrapper { padding-top: 0 !important; margin-top: 0 !important; background-color: #fff !important; }
-
-/* Hide the breadcrumb section if it's taking up space */
-html.embedded-view .header-breadcrumb { display: none !important; }
-html.embedded-view .page-header { display: none !important; }
-
-/* Ensure the iframe body doesn't add mysterious top gaps */
-#page-wrapper > .container-fluid > * { margin-top: 0 !important; }
-
-/* Adjust font sizes as requested by user and remove the dashed line */
-.interpretation-hero-title { font-size: 1.8rem !important; margin-bottom: 0.2rem !important; }
-.interpretation-hero-lead { font-size: 1.25rem !important; }
-.interpretation-hero { padding: 0 0 1rem !important; margin: 0 0 1rem !important; border-bottom: none !important; }
-
-/* Responsive layout fix for columns inside the embedded iframe */
-@media (max-width: 1200px) {
-    .col-md-4 {
-        width: 100% !important;
-        float: none !important;
-        margin-bottom: 2rem !important;
-    }
+html.embedded-view #wrapper > nav.navbar,
+html.embedded-view #wrapper > .navbar-default.sidebar,
+html.embedded-view footer,
+html.embedded-view .header-breadcrumb,
+html.embedded-view .page-header {
+    display: none;
 }
 
-/* Styling Interpretation Tabs to match Vue's .config-tabs */
+html.embedded-view #wrapper {
+    padding-top: 0;
+    margin-top: 0;
+}
+
+html.embedded-view #page-wrapper {
+    margin: 0;
+    padding: 0;
+    border-left: none;
+}
+
+html.embedded-view,
+html.embedded-view body,
+html.embedded-view #wrapper,
+html.embedded-view #page-wrapper {
+    background-color: #fff;
+}
+
+html.embedded-view #page-wrapper > .container-fluid {
+    margin-top: 0;
+    padding: 16px 16px 20px;
+    box-sizing: border-box;
+}
+
+html.embedded-view #page-wrapper > .container-fluid > * {
+    margin-top: 0;
+}
+
+html.embedded-view .interpretation-hero-title {
+    font-size: 1.8rem;
+    margin-bottom: 0.2rem;
+}
+
+html.embedded-view .interpretation-hero-lead {
+    font-size: 1.25rem;
+}
+
+html.embedded-view .interpretation-hero {
+    padding: 0 0 1rem;
+    margin: 0 0 1rem;
+    border-bottom: none;
+}
+
+/* Video SPA already owns Rooms/Services tabs */
+html.embedded-view .interpretation-content--services-only {
+    margin-bottom: 0;
+}
+
+html.embedded-view .interpretation-content--services-only > .nav-tabs {
+    display: none;
+}
+
+html.embedded-view .interpretation-content--services-only .tab-content {
+    border: none;
+    border-radius: 0;
+    padding: 0;
+    background: transparent;
+    box-shadow: none;
+}
+
+html.embedded-view .interpretation-content--services-only .search-container {
+    max-width: 360px;
+    width: 100%;
+    margin: 0 0 16px auto;
+}
+
 html.embedded-view .interpretation-content {
     margin-bottom: 20px;
 }
+
 html.embedded-view .interpretation-content .nav-tabs {
     display: flex;
-    border-bottom: 1px solid #e2e8f0;
+    flex-wrap: wrap;
+    border-bottom: 1px solid #dddddd;
     margin: 0;
     padding: 0;
-    gap: 8px;
+    gap: 0;
     list-style: none;
 }
+
 html.embedded-view .interpretation-content .nav-tabs > li {
     float: none;
-    margin-bottom: -1px; /* To overlap the border-bottom of the ul */
+    margin: 0 2px -1px 0;
 }
+
 html.embedded-view .interpretation-content .nav-tabs > li > a {
-    background: transparent !important;
-    border: none !important;
-    border-bottom: 2px solid transparent !important;
-    padding: 10px 16px;
+    display: block;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px 4px 0 0;
+    padding: 10px 15px;
+    margin-right: 0;
     font-size: 14px;
-    font-weight: 600;
-    color: #64748b !important;
+    font-weight: 400;
+    color: #337ab7;
+    text-decoration: none;
     cursor: pointer;
-    transition: color 0.15s ease, border-bottom-color 0.15s ease;
-    border-radius: 0 !important;
-    margin-right: 0 !important;
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
-html.embedded-view .interpretation-content .nav-tabs > li > a:hover {
-    color: #0f172a !important;
-    background: transparent !important;
-    border-bottom: 2px solid transparent !important;
+
+html.embedded-view .interpretation-content .nav-tabs > li > a:hover,
+html.embedded-view .interpretation-content .nav-tabs > li > a:focus {
+    background-color: #eeeeee;
+    border-color: #eeeeee #eeeeee #dddddd;
+    color: #23527c;
 }
+
 html.embedded-view .interpretation-content .nav-tabs > li.active > a,
 html.embedded-view .interpretation-content .nav-tabs > li.active > a:hover,
 html.embedded-view .interpretation-content .nav-tabs > li.active > a:focus {
-    color: #2185d0 !important;
-    border: none !important;
-    border-bottom: 2px solid #2185d0 !important;
-    background: transparent !important;
+    color: #555555;
+    background-color: #ffffff;
+    border: 1px solid #dddddd;
+    border-bottom-color: #ffffff;
+    font-weight: 400;
+    cursor: default;
+}
+
+@media (max-width: 1100px) {
+    html.embedded-view,
+    html.embedded-view body,
+    html.embedded-view #wrapper,
+    html.embedded-view #page-wrapper {
+        max-width: 100%;
+        overflow-x: hidden;
+    }
+
+    html.embedded-view #page-wrapper > .container-fluid {
+        padding: 12px;
+        max-width: 100%;
+        box-sizing: border-box;
+    }
+
+    html.embedded-view .interpretation-content,
+    html.embedded-view .interpretation-content--services-only,
+    html.embedded-view .tab-content {
+        max-width: 100%;
+        min-width: 0;
+        box-sizing: border-box;
+    }
+
+    html.embedded-view .interpretation-content--services-only .search-container {
+        max-width: none;
+        width: 100%;
+        margin: 0 0 12px 0;
+    }
+
+    html.embedded-view .interpretation-service-card {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 12px;
+        padding: 14px;
+        max-width: 100%;
+        width: 100%;
+        box-sizing: border-box;
+        overflow: hidden;
+    }
+
+    html.embedded-view .interpretation-service-icon {
+        margin-right: 0;
+    }
+
+    html.embedded-view .interpretation-service-info {
+        min-width: 0;
+        max-width: 100%;
+    }
+
+    html.embedded-view .interpretation-service-title {
+        flex-wrap: wrap;
+        gap: 6px;
+    }
+
+    html.embedded-view .interpretation-service-desc,
+    html.embedded-view .interpretation-service-info .alert {
+        max-width: 100%;
+        overflow-wrap: anywhere;
+        word-break: break-word;
+    }
+
+    html.embedded-view .interpretation-service-actions {
+        margin-left: 0;
+        min-width: 0;
+        width: 100%;
+    }
+
+    html.embedded-view .interpretation-service-actions .btn {
+        width: 100%;
+    }
+
+    html.embedded-view .col-md-4 {
+        width: 100%;
+        float: none;
+        margin-bottom: 2rem;
+    }
+}
+
+@media (max-width: 640px) {
+    html.embedded-view #page-wrapper > .container-fluid {
+        padding: 8px;
+    }
 }

@@ -35,6 +35,7 @@ from .room_control import (
     stop_room_session,
     update_room_interpretation,
 )
+from .settings import is_interpretation_enabled, use_plugin_language_streams
 
 PLUGIN_MODULE = "interpretation"
 
@@ -53,11 +54,14 @@ def _notify_stop_result(request, room, result) -> None:
         messages.warning(request, result.warning)
 
 
-def _dashboard_url(event):
-    return reverse(
+def _dashboard_url(event, request=None):
+    url = reverse(
         "plugins:interpretation:dashboard",
         kwargs={"organizer": event.organizer.slug, "event": event.slug},
     )
+    if request is not None and request.GET.get("panel") == "services":
+        return f"{url}?panel=services"
+    return url
 
 
 def _rooms_url(event):
@@ -193,6 +197,10 @@ class InterpretationOverview(
         except Exception:
             pass
         context["voxbento_globally_configured"] = bool(client_id and voxbento_base)
+        context["voxbento_hidden_in_video"] = bool(
+            grant and not grant.is_disconnected and is_interpretation_enabled(event)
+        ) and not use_plugin_language_streams(event)
+        context["services_only"] = request.GET.get("panel") == "services"
 
         return render(request, self.template_name, context)
 
@@ -255,7 +263,7 @@ class InterpretationOverview(
                     synced += backend.sync_booths(request.event, interp)
                 except VoxbentoTemporarilyUnavailable:
                     messages.error(request, _("VoxBento is temporarily unavailable."))
-                    return redirect(_dashboard_url(request.event))
+                    return redirect(_dashboard_url(request.event, request))
                 except Exception as e:
                     messages.error(request, _("Sync failed for room {r}: {e}").format(r=interp.room.name, e=str(e)))
 
@@ -264,8 +272,8 @@ class InterpretationOverview(
             else:
                 messages.warning(request, _("No interpretation booths were synced."))
 
-            return redirect(_dashboard_url(request.event))
-        return _process_event_settings_post(request, request.event, redirect_url=_dashboard_url(request.event))
+            return redirect(_dashboard_url(request.event, request))
+        return _process_event_settings_post(request, request.event, redirect_url=_dashboard_url(request.event, request))
 
 
 class InterpretationInterpreters(
@@ -287,7 +295,7 @@ class InterpretationInterpreters(
         event = request.event
         backend_id = request.POST.get(INTERPRETER_ID_KEY)
         action = request.POST.get(INTERPRETER_ACTION_KEY)
-        redirect_url = _dashboard_url(event)
+        redirect_url = _dashboard_url(event, request)
         backend = get_backend(backend_id or "")
 
         if not backend.uses_event_credentials:
@@ -376,7 +384,7 @@ class InterpretationRoomSettings(
     def get_success_url(self, room_id=None):
         url = _dashboard_url(self.request.event)
         if room_id:
-            return f"{url}?room={room_id}#room-{room_id}"
+            return f"{url}?room={room_id}"
         return url
 
     def get(self, request, *args, **kwargs):
@@ -604,12 +612,16 @@ class InterpretationRoomSettings(
                 voxbento_event_slug = get_voxbento_event_slug(event)
                 voxbento_workspace_url = f"{voxbento_base_url.rstrip('/')}/workspace"
                 voxbento_event_url = f"{voxbento_workspace_url}/events/by-slug/{voxbento_event_slug}"
-                if interpretation and interpretation.backend_session_id:
-                    room_ref = interpretation.backend_session_id
+                room_ref = None
+                if interpretation:
+                    if interpretation.backend_session_id and interpretation.backend_session_id.isdigit():
+                        room_ref = interpretation.backend_session_id
+                    elif interpretation.backend_config and interpretation.backend_config.get("voxbento_room_id"):
+                        room_ref = str(interpretation.backend_config["voxbento_room_id"])
+                if room_ref:
                     vox_room_url = f"{voxbento_event_url}/rooms/{room_ref}/?by=id"
                 else:
-                    room_ref = room.pk
-                    vox_room_url = f"{voxbento_event_url}/rooms/by-eventyay/{room_ref}/"
+                    vox_room_url = f"{voxbento_event_url}/rooms/by-eventyay/{room.pk}/"
 
             rooms.append(
                 {

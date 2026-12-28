@@ -1,5 +1,7 @@
 """Tests for plugin-owned attendee language streams."""
 
+from __future__ import annotations
+
 import pytest
 from django.core.exceptions import ValidationError
 
@@ -8,6 +10,7 @@ from interpretation.language_streams import (
     is_usable_stream_entry,
     is_whep_or_url_source,
     normalize_audio_source,
+    normalize_youtube_video_id,
     validate_language_streams,
 )
 from interpretation.models import RoomInterpretation
@@ -26,6 +29,72 @@ def test_normalize_audio_source_whep_url():
     url = "https://whep.example.com/live/de"
     assert normalize_audio_source(url) == url
     assert is_whep_or_url_source(url) is True
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://youtu.be/dQw4w9WgXcQ?t=10",
+        "youtu.be/dQw4w9WgXcQ",
+        "www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://m.youtube.com/watch?feature=share&v=dQw4w9WgXcQ",
+        "https://www.youtube.com/embed/dQw4w9WgXcQ",
+        "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?autoplay=1",
+        "https://youtube.com/shorts/dQw4w9WgXcQ",
+        "https://www.youtube.com/live/dQw4w9WgXcQ?si=abc",
+        "https://gaming.youtube.com/watch?v=dQw4w9WgXcQ",
+        "//www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "//youtu.be/dQw4w9WgXcQ",
+        "HTTPS://WWW.YOUTUBE.COM/watch?v=dQw4w9WgXcQ",
+    ],
+)
+def test_normalize_audio_source_youtube_urls(url):
+    assert normalize_audio_source(url) == "dQw4w9WgXcQ"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        # 11 ID-like characters after /live/, /v/ or v= on a host that is not YouTube.
+        "https://cdn.example.org/live/mainstage01/index.m3u8",
+        "https://media.example.org/live/keynote-hall/whep",
+        "https://media.example.org/v/hall-b-floor/whep",
+        "https://stream.example.org/hls/index.m3u8?rev=20261220abc",
+        "https://evil.example/youtube.com/watch?v=dQw4w9WgXcQ",
+    ],
+)
+def test_normalize_audio_source_keeps_non_youtube_urls(url):
+    assert normalize_audio_source(url) == url
+    assert is_whep_or_url_source(url) is True
+
+
+def test_normalize_youtube_video_id_prefers_path_id_over_query_v():
+    url = "https://www.youtube.com/embed/dQw4w9WgXcQ?v=M7lc1UVf-VE"
+    assert normalize_youtube_video_id(url) == "dQw4w9WgXcQ"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "ftp://youtube.com/watch?v=dQw4w9WgXcQ",
+        "javascript://youtube.com/watch?v=dQw4w9WgXcQ",
+    ],
+)
+def test_normalize_audio_source_rejects_non_http_youtube_urls(url):
+    assert normalize_youtube_video_id(url) is None
+    assert normalize_audio_source(url) is None
+
+
+def test_normalize_youtube_video_id_ignores_oversized_urls():
+    url = "https://www.youtube.com/watch?" + "x=1&" * 1000 + "v=dQw4w9WgXcQ"
+    assert normalize_youtube_video_id(url) is None
+
+
+def test_normalize_youtube_video_id_rejects_invalid_values():
+    assert normalize_youtube_video_id("https://www.youtube.com/watch?v=tooShort") is None
+    assert normalize_youtube_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQextra") is None
+    assert normalize_youtube_video_id("dQw4w9WgXcQ!") is None
+    assert normalize_youtube_video_id("") is None
 
 
 def test_validate_language_streams_rejects_duplicate_language():

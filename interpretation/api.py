@@ -15,8 +15,10 @@ from .backends.registry import get_backend
 from .backends.voxbento_api import get_voxbento_event_slug
 from .models import RoomInterpretation
 from .room_control import (
+    clear_room_interpretation_setup,
     get_interpretation,
     plugin_enabled,
+    serialize_event_interpretation_rooms,
     serialize_room_interpretation,
     start_room_session,
     stop_room_session,
@@ -89,6 +91,20 @@ class AttendeeVideoPermission(BasePermission):
 PLUGIN_MODULE = "interpretation"
 
 logger = logging.getLogger(__name__)
+
+
+class EventInterpretationViewSet(PretalxViewSetMixin, viewsets.ViewSet):
+    """Interpretation status for the Video organiser, keyed by core room id."""
+
+    queryset = RoomInterpretation.objects.none()
+    permission_classes = [EventPermission]
+    permission = "can_change_event_settings"
+    endpoint = "event_interpretation"
+
+    def list(self, request, **kwargs):
+        if not plugin_enabled(self.event):
+            raise NotFound("Interpretation is not enabled for this event.")
+        return Response({"rooms": serialize_event_interpretation_rooms(self.event)})
 
 
 class RoomInterpretationViewSet(PretalxViewSetMixin, viewsets.ViewSet):
@@ -184,6 +200,15 @@ class RoomInterpretationViewSet(PretalxViewSetMixin, viewsets.ViewSet):
         payload = serialize_room_interpretation(room, self.event, result.interpretation)
         return Response(payload)
 
+    @action(detail=False, methods=["post"], url_path="clear")
+    def clear(self, request, room_pk=None, **kwargs):
+        room = self._ensure_room()
+        try:
+            interpretation = clear_room_interpretation_setup(room, self.event)
+        except ValueError as exc:
+            raise ValidationError({"detail": str(exc)}) from exc
+        return Response(serialize_room_interpretation(room, self.event, interpretation))
+
     @action(detail=False, methods=["post"], url_path="stop")
     def stop(self, request, room_pk=None, **kwargs):
         room = self._ensure_room()
@@ -195,17 +220,27 @@ class RoomInterpretationViewSet(PretalxViewSetMixin, viewsets.ViewSet):
             payload["warning"] = result.warning
         return Response(payload)
 
-    def _make_voxbento_request(self, method, oauth_path, legacy_path=None, **kwargs):
+    def _make_voxbento_request(
+        self,
+        method,
+        oauth_path,
+        legacy_path=None,
+        legacy_json=None,
+        **kwargs,
+    ):
         import requests
 
-        from .backends.voxbento_credentials import get_voxbento_api_key, get_voxbento_base_url
+        from .backends.voxbento_credentials import VoxbentoError, get_voxbento_api_key, get_voxbento_server_url
         from .backends.voxbento_oauth import (
             VoxbentoReauthorizationRequired,
             VoxbentoTemporarilyUnavailable,
             get_valid_access_token,
         )
 
-        base_url = get_voxbento_base_url(self.event)
+        try:
+            base_url = get_voxbento_server_url(self.event)
+        except VoxbentoError as e:
+            return None, False, {"detail": str(e), "status": 400}
         grant = getattr(self.event, "voxbento_oauth_grant", None)
 
         def get_token():
@@ -227,6 +262,8 @@ class RoomInterpretationViewSet(PretalxViewSetMixin, viewsets.ViewSet):
             return None, False, {"detail": "VoxBento is not configured for this event.", "status": 400}
 
         path = oauth_path if is_oauth else (legacy_path or oauth_path)
+        if not is_oauth and legacy_json is not None:
+            kwargs["json"] = legacy_json
         url = f"{base_url.rstrip('/')}/{path.lstrip('/')}"
 
         headers = kwargs.pop("headers", {})
@@ -277,8 +314,13 @@ class RoomInterpretationViewSet(PretalxViewSetMixin, viewsets.ViewSet):
         legacy_path = "api/v1/tokens/listener"
 
         payload = {"event_slug": voxbento_event_slug}
+        legacy_payload = {"event_slug": self.event.slug}
         response, is_oauth, error = self._make_voxbento_request(
-            "POST", oauth_path, legacy_path=legacy_path, json=payload
+            "POST",
+            oauth_path,
+            legacy_path=legacy_path,
+            legacy_json=legacy_payload,
+            json=payload,
         )
 
         if error:
@@ -318,7 +360,8 @@ class RoomInterpretationViewSet(PretalxViewSetMixin, viewsets.ViewSet):
 
         voxbento_event_slug = get_voxbento_event_slug(self.event)
         path = f"api/events/{voxbento_event_slug}/booths"
-        response, is_oauth, error = self._make_voxbento_request("GET", path)
+        legacy_path = f"api/events/{self.event.slug}/booths"
+        response, is_oauth, error = self._make_voxbento_request("GET", path, legacy_path=legacy_path)
 
         if error or not response.ok:
             return Response({"booths": []}, status=200)
