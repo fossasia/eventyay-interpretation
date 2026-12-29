@@ -29,7 +29,7 @@ def load_language_map():
         except FileNotFoundError as exc:
             last_error = exc
             continue
-        except (OSError, yaml.YAMLError) as exc:
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
             last_error = exc
             continue
         if isinstance(catalog, dict):
