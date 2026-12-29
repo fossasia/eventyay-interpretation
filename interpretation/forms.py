@@ -1,8 +1,11 @@
+from __future__ import annotations
+
 from django import forms
 from django.contrib import messages
 from django.utils.translation import gettext_lazy as _
 from eventyay.base.forms import SettingsForm
 
+from .language_map import load_language_map
 from .settings import (
     SETTING_IS_ENABLED,
     is_interpretation_enabled,
@@ -137,24 +140,11 @@ def room_form_prefix(room_id: int) -> str:
     return f"room-{room_id}"
 
 
-import os
-
-
 def get_language_choices():
-    map_path = os.path.join(os.path.dirname(__file__), "language_map.yml")
-    try:
-        with open(map_path, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-            choices = [("", _("Select a Language..."))]
-            for line in lines:
-                if ":" in line:
-                    lang, code = line.split(":", 1)
-                    lang = lang.strip()
-                    code = code.strip().strip("'\"")
-                    choices.append((code, f"{lang} ({code})"))
-            return choices
-    except Exception:
-        return [("", _("Select a Language...")), ("en", "English (en)")]
+    catalog = load_language_map() or {"English": "en"}
+    choices = [("", _("Select a Language..."))]
+    choices.extend((code, f"{name} ({code})") for name, code in catalog.items())
+    return choices
 
 
 class RoomConfigureForm(forms.Form):
