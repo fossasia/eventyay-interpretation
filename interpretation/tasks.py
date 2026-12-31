@@ -6,6 +6,7 @@ import redis
 import requests
 from celery import shared_task
 from celery.exceptions import MaxRetriesExceededError
+from django_scopes import scope
 from eventyay.base.models import Event, Room
 
 from .backends.voxbento_api import (
@@ -13,8 +14,12 @@ from .backends.voxbento_api import (
     delete_voxbento_room,
     is_webhook_subscription_healthy,
     subscribe_to_voxbento_webhooks,
+    unlinked_voxbento_rooms,
 )
+from .backends.voxbento_credentials import VoxbentoError
+from .room_control import plugin_enabled
 from .room_sync import ActiveSessionConflict, is_connection_ended, link_new_room, mark_disconnected, sync_room
+from .settings import is_interpretation_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -125,18 +130,29 @@ def sync_voxbento_connection(self, event_id: int) -> None:
 
 @shared_task(bind=True, max_retries=5, retry_backoff=True)
 def sync_all_rooms_to_voxbento(self, event_id: int) -> None:
-    try:
-        event = Event._base_manager.get(pk=event_id)
-        grant = getattr(event, "voxbento_oauth_grant", None)
-        if not grant or grant.event_provisioning_failed:
+    event = Event._base_manager.filter(pk=event_id).first()
+    grant = getattr(event, "voxbento_oauth_grant", None)
+    if (
+        not grant
+        or not grant.access_token
+        or not grant.event_provisioned
+        or grant.event_provisioning_failed
+        or grant.is_disconnected
+        or grant.needs_reauth
+        or not plugin_enabled(event)
+        or not is_interpretation_enabled(event)
+    ):
+        return
+    with scope(event=event):
+        for room_id in event.rooms.filter(deleted=False).values_list("pk", flat=True):
+            sync_single_room_to_voxbento.delay(room_id, event.pk, "upsert")
+        try:
+            unlinked = unlinked_voxbento_rooms(event)
+        except (requests.RequestException, VoxbentoError) as exc:
+            logger.warning("Could not list VoxBento rooms for event %s: %s", event.pk, type(exc).__name__)
             return
-
-        rooms = list(event.rooms.filter(deleted=False))
-        for room in rooms:
-            sync_single_room_to_voxbento.delay(room.id, event.id, "upsert")
-
-    except Exception as e:
-        logger.error(f"Failed to bulk sync rooms for event {event_id}: {e}", exc_info=True)
+    for remote_id, name in unlinked.items():
+        add_room_from_voxbento.delay(event.pk, remote_id, name)
 
 
 def _do_sync_single_room_to_voxbento(room_id: int, event_id: int, action: str, room_being_saved=None) -> bool:
@@ -152,17 +168,19 @@ def _do_sync_single_room_to_voxbento(room_id: int, event_id: int, action: str, r
 
         if action == "delete":
             # A retry may come after the room was restored here. Rows deleted for good are deleted there too.
-            if Room.objects.filter(pk=room_id, deleted=False).exists():
-                return False
+            with scope(event=event):
+                if Room.objects.filter(event=event, pk=room_id, deleted=False).exists():
+                    return False
             delete_voxbento_room(event, room_id)
             return False
 
-        room = room_being_saved or Room.objects.get(id=room_id)
-        if room.deleted:
-            return False
         try:
-            if not sync_room(event, room, being_saved=room_being_saved is not None):
-                return True
+            with scope(event=event):
+                room = room_being_saved or Room.objects.get(event=event, id=room_id)
+                if room.deleted or room.event_id != event.pk:
+                    return False
+                if not sync_room(event, room, being_saved=room_being_saved is not None):
+                    return True
         except ActiveSessionConflict:
             logger.error("VoxBento refused to sync room %s due to active session. Aborting.", room_id)
             grant.room_sync_failed = True
@@ -210,7 +228,10 @@ def add_room_from_voxbento(self, event_id: int, voxbento_room_id: int, name: str
     """Add a room that was created in VoxBento."""
     try:
         event = Event._base_manager.get(pk=event_id)
-        room = link_new_room(event, voxbento_room_id, name)
+        if not plugin_enabled(event) or not is_interpretation_enabled(event):
+            return
+        with scope(event=event):
+            room = link_new_room(event, voxbento_room_id, name)
     except Event.DoesNotExist:
         return
     except requests.RequestException as e:
@@ -236,11 +257,7 @@ def disconnect_if_ended(self, event_id: int, event_deleted: bool) -> None:
 
 @shared_task
 def check_voxbento_connection(event_id: int) -> None:
-    """Repair the webhooks and compare all linked rooms, in case a webhook got lost.
-
-    A room made in VoxBento whose room.created webhook got lost is not found here. VoxBento's room list does not
-    say which of its rooms are linked, so an organizer adds such a room in eventyay.
-    """
+    """Repair the webhook subscription and reconcile rooms in both directions."""
     event = Event._base_manager.filter(pk=event_id).first()
     grant = getattr(event, "voxbento_oauth_grant", None)
     if not grant or grant.is_disconnected or grant.needs_reauth or not grant.event_provisioned:

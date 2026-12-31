@@ -296,6 +296,39 @@ def delete_voxbento_event(event: Event) -> None:
     resp.raise_for_status()
 
 
+def unlinked_voxbento_rooms(event: Event) -> dict[int, str]:
+    """Find rooms created before subscription or missed during delivery outages."""
+    base_url = get_voxbento_base_url(event)
+    if not base_url:
+        return {}
+    token = get_valid_access_token(event.voxbento_oauth_grant.pk)
+    if not token:
+        return {}
+    response = requests.get(
+        f"{base_url.rstrip('/')}/api/v1/events/{event.slug}/rooms",
+        headers={"Authorization": f"Bearer {token}"},
+        timeout=5.0,
+        allow_redirects=False,
+    )
+    if response.status_code in (404, 405):
+        return {}
+    response.raise_for_status()
+    rows = response.json()
+    if not isinstance(rows, list):
+        return {}
+    # Older servers omit the link altogether. Only an explicit null is safe to import.
+    return {
+        row["id"]: row["display_name"]
+        for row in rows
+        if isinstance(row, dict)
+        and "eventyay_room_id" in row
+        and row["eventyay_room_id"] is None
+        and type(row.get("id")) is int
+        and row["id"] > 0
+        and isinstance(row.get("display_name"), str)
+    }
+
+
 def get_voxbento_room(event: Event, room_id: int, access_token: str | None = None) -> dict | None:
     """
     Return the room as VoxBento has it now, or None when it doesn't have the room.

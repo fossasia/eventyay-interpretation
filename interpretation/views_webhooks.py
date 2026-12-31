@@ -9,9 +9,10 @@ from django.http import HttpResponse, JsonResponse
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_exempt
 from django.views.generic import View
+from django_scopes import scope
 from eventyay.base.models import Room
 
-from .models import VoxbentoOAuthGrant
+from .models import RoomInterpretation, VoxbentoOAuthGrant
 from .room_sync import paused_sync
 
 logger = logging.getLogger(__name__)
@@ -116,7 +117,8 @@ class VoxbentoWebhookReceiverView(View):
                 logger.info("Ignoring VoxBento webhook for disconnected event %s: %s", event_slug, event_type)
                 return HttpResponse("OK", status=200)
             if handler:
-                handler(locked.event, data)
+                with scope(event=locked.event):
+                    handler(locked.event, data)
 
         return HttpResponse("OK", status=200)
 
@@ -161,31 +163,41 @@ class VoxbentoWebhookReceiverView(View):
         return verified
 
     def _get_room_from_booth_id(self, event, booth_id):
-        if not booth_id:
+        if not isinstance(booth_id, str):
             return None
         # booth_id format is event_slug-room_id-language_code
         parts = booth_id.rsplit("-", 2)
-        if len(parts) != 3:
+        if len(parts) != 3 or parts[0] != event.slug:
             return None
 
         v_room_ref = parts[1]
         # 1. First check if any room in this event matches VoxBento's room ID
-        room = Room.objects.filter(
+        rooms = Room.objects.filter(
             event=event,
-            interpretation__backend_config__voxbento_room_id=v_room_ref,
-        ).first()
+            deleted=False,
+            interpretation__voxbento_state__removed__isnull=True,
+            interpretation__interpreter__in=(
+                RoomInterpretation.INTERPRETER_NONE,
+                RoomInterpretation.INTERPRETER_VOXBENTO,
+            ),
+        )
+        room = rooms.filter(interpretation__backend_config__voxbento_room_id=v_room_ref).first()
         if not room:
-            room = Room.objects.filter(
-                event=event,
+            room = rooms.filter(
+                interpretation__backend_config__voxbento_room_id__isnull=True,
                 interpretation__backend_session_id=v_room_ref,
             ).first()
         if room:
             return room
 
-        # 2. Fallback to Eventyay's internal room database ID
+        # 2. Older connections used Eventyay IDs. Never override an explicit link to another room.
         try:
             room_id = int(v_room_ref)
-            return Room.objects.get(id=room_id, event=event)
+            legacy = rooms.select_related("interpretation").get(
+                pk=room_id, interpretation__backend_config__voxbento_room_id__isnull=True
+            )
+            if not legacy.interpretation.backend_session_id.isdigit():
+                return legacy
         except (ValueError, Room.DoesNotExist):
             pass
 
@@ -211,16 +223,15 @@ class VoxbentoWebhookReceiverView(View):
         if str(linked_id or "").isdigit():
             room = rooms.filter(pk=linked_id).first()
         else:
-            # A room deleted here keeps its link. Prefer the one that is in use.
-            room = (
-                rooms.filter(interpretation__backend_config__voxbento_room_id=str(voxbento_id))
-                .order_by("deleted", "pk")
-                .first()
-            )
+            room = rooms.filter(
+                deleted=False,
+                interpretation__backend_config__voxbento_room_id=str(voxbento_id),
+                interpretation__voxbento_state__removed__isnull=True,
+            ).first()
         if room:
             if not room.deleted:
                 sync_single_room_to_voxbento.delay(room.pk, event.pk, "upsert")
-        elif not linked_id and isinstance(voxbento_id, int):
+        elif not linked_id and type(voxbento_id) is int and voxbento_id > 0:
             add_room_from_voxbento.delay(event.pk, voxbento_id, str(data.get("name") or ""))
 
     def handle_live_changed(self, event, data):
@@ -245,10 +256,6 @@ class VoxbentoWebhookReceiverView(View):
         room = self._get_room_from_booth_id(event, data.get("booth_id"))
         if not room or not hasattr(room, "interpretation"):
             return
-
-        from django.db import transaction
-
-        from interpretation.models import RoomInterpretation
 
         with transaction.atomic():
             interp = RoomInterpretation.objects.select_for_update().get(id=room.interpretation.id)
@@ -280,10 +287,6 @@ class VoxbentoWebhookReceiverView(View):
         room = self._get_room_from_booth_id(event, data.get("booth_id"))
         if not room or not hasattr(room, "interpretation"):
             return
-
-        from django.db import transaction
-
-        from interpretation.models import RoomInterpretation
 
         with transaction.atomic():
             interp = RoomInterpretation.objects.select_for_update().get(id=room.interpretation.id)
@@ -335,10 +338,6 @@ class VoxbentoWebhookReceiverView(View):
         room = self._get_room_from_booth_id(event, data.get("booth_id"))
         if not room or not hasattr(room, "interpretation"):
             return
-
-        from django.db import transaction
-
-        from interpretation.models import RoomInterpretation
 
         participant = {
             "participant_id": data.get("participant_id"),
