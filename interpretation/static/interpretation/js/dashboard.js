@@ -1,23 +1,24 @@
-if (typeof BroadcastChannel !== 'undefined') {
-    const handleOAuthComplete = function (event) {
-        if (event.data === 'oauth_complete') {
-            window.location.reload();
-        }
-    };
-    try {
-        const bcPrimary = new BroadcastChannel('voxbento_oauth');
-        bcPrimary.onmessage = handleOAuthComplete;
-    } catch (e) {}
-    try {
-        const bcLegacy = new BroadcastChannel('oauth_channel');
-        bcLegacy.onmessage = handleOAuthComplete;
-    } catch (e) {}
+let activePopup = null;
+let popupChannel = null;
+let popupKey = null;
+
+function finishConnection() {
+    if (!activePopup) return;
+    activePopup = null;
+    popupKey = null;
+    popupChannel?.close();
+    popupChannel = null;
+    window.location.reload();
 }
 
-window.addEventListener('message', function (event) {
-    if (event.origin === window.location.origin && event.data === 'oauth_complete') {
-        window.location.reload();
+window.addEventListener('message', (event) => {
+    if (event.origin === window.location.origin && event.source === activePopup && event.data === 'oauth_complete') {
+        finishConnection();
     }
+});
+
+window.addEventListener('storage', (event) => {
+    if (event.key === popupKey && event.newValue === 'oauth_complete') finishConnection();
 });
 
 function openVoxbentoPopup(url, width, height) {
@@ -27,7 +28,7 @@ function openVoxbentoPopup(url, width, height) {
     const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - height) / 2));
     const popup = window.open(
         url,
-        'voxbento_oauth',
+        '_blank',
         'width=' + width + ',height=' + height + ',left=' + left + ',top=' + top + ',resizable=yes,scrollbars=yes,status=no'
     );
     if (popup && popup.focus) {
@@ -36,40 +37,38 @@ function openVoxbentoPopup(url, width, height) {
     return popup;
 }
 
-// Global capture-phase click handler (CSP-safe, captures clicks before default navigation)
-document.addEventListener('click', function (e) {
-    const link = e.target && e.target.closest ? e.target.closest('.js-voxbento-popup') : null;
-    if (link) {
-        e.preventDefault();
-        e.stopPropagation();
-        const popup = openVoxbentoPopup(
-            link.href,
-            link.getAttribute('data-popup-width'),
-            link.getAttribute('data-popup-height')
-        );
-        if (!popup || popup.closed || typeof popup.closed === 'undefined') {
-            window.location.href = link.href;
+document.addEventListener('click', (event) => {
+    const link = event.target.closest('.js-voxbento-popup');
+    if (!link) return;
+    event.preventDefault();
+    const url = new URL(link.href);
+    // The browser may sever window.opener when we visit VoxBento. Only the initiating
+    // document listens on this channel, so another settings tab keeps its edits.
+    popupChannel?.close();
+    popupChannel = null;
+    popupKey = null;
+    if (window.crypto?.randomUUID) {
+        const attempt = window.crypto.randomUUID();
+        popupKey = 'voxbento_oauth_' + attempt;
+        url.searchParams.set('popup', attempt);
+        if ('BroadcastChannel' in window) {
+            try {
+                popupChannel = new BroadcastChannel(popupKey);
+                popupChannel.onmessage = (message) => {
+                    if (message.target === popupChannel && message.data === 'oauth_complete') finishConnection();
+                };
+            } catch (error) {
+                console.warn('VoxBento popup will use its opener to complete sign-in.', error);
+            }
         }
-        return false;
+    }
+    activePopup = openVoxbentoPopup(url.href, link.dataset.popupWidth, link.dataset.popupHeight);
+    if (!activePopup) {
+        popupChannel?.close();
+        // A same-origin Video iframe cannot display the external sign-in page.
+        window.top.location.href = link.href;
     }
 }, true);
-
-// jQuery delegation fallback
-if (typeof $ !== 'undefined') {
-    $(document).on('click', '.js-voxbento-popup', function (e) {
-        e.preventDefault();
-        e.stopPropagation();
-        const popup = openVoxbentoPopup(
-            this.href,
-            this.getAttribute('data-popup-width'),
-            this.getAttribute('data-popup-height')
-        );
-        if (!popup || popup.closed || typeof popup.closed === 'undefined') {
-            window.location.href = this.href;
-        }
-        return false;
-    });
-}
 
 document.addEventListener('click', function (event) {
     const button = event.target && event.target.closest ? event.target.closest('.interpretation-room-toggle') : null;
@@ -129,9 +128,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
     // Deep-linking to rooms tab and specific room panel
     if (window.location.hash === '#rooms' || window.location.search.indexOf('room=') !== -1) {
-        if (typeof $ !== 'undefined' && $('.nav-tabs a[href="#rooms"]').length) {
-            $('.nav-tabs a[href="#rooms"]').tab('show');
-        }
+        document.querySelector('.nav-tabs a[href="#rooms"]')?.click();
     }
     const match = window.location.search.match(/room=(\d+)/);
     if (match && match[1]) {

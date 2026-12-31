@@ -6,6 +6,7 @@ import time
 from contextlib import contextmanager, nullcontext
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlparse
+from uuid import uuid4
 
 import pytest
 import redis.exceptions
@@ -39,6 +40,27 @@ def attempt(organizer_client, event):
 
 def callback(client, state, **params):
     return client.get(reverse("plugins:interpretation:oauth_callback"), {"state": state, **params})
+
+
+def test_success_notifies_only_the_popup_that_started_this_attempt(organizer_client, event, attempt):
+    popup = str(uuid4())
+    url = reverse(
+        "plugins:interpretation:oauth_connect", kwargs={"organizer": event.organizer.slug, "event": event.slug}
+    )
+    started = organizer_client.get(url, {"popup": popup})
+    assert popup not in started["Location"]
+    state = parse_qs(urlparse(started["Location"]).query)["state"][0]
+    assert state != attempt
+    token = Mock()
+    token.json.return_value = {"access_token": "a", "refresh_token": "r", "event": event.slug}
+    with (
+        patch("interpretation.views_oauth.requests.post", return_value=token),
+        patch("interpretation.views_oauth.sync_voxbento_connection.delay"),
+    ):
+        response = callback(organizer_client, state, code="code", popup=str(uuid4()))
+    assert response.context["success"] is True
+    assert f'data-popup="{popup}"'.encode() in response.content
+    assert not organizer_client.session[f"voxbento_oauth_state:{attempt}"].get("popup")
 
 
 def test_duplicate_slugs_resolve_session_event(organizer_client, event, attempt, django_capture_on_commit_callbacks):

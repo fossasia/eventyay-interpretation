@@ -8,6 +8,7 @@ import secrets
 import time
 import urllib.parse
 from datetime import timedelta
+from uuid import UUID
 
 import redis.exceptions
 import requests
@@ -162,8 +163,14 @@ class VoxbentoOAuthConnectView(EventSettingsPermissionMixin, View):
 
         verifier, challenge = generate_pkce()
 
+        # Only for returning to the initiating browser tab. Never send this identifier to the provider.
+        try:
+            popup = str(UUID(request.GET["popup"]))
+        except (KeyError, ValueError):
+            popup = ""
         state = f"{event.slug}::{secrets.token_urlsafe(16)}"
         request.session[f"voxbento_oauth_state:{state}"] = {
+            "popup": popup,
             "state": state,
             "event_id": event.pk,
             "event_slug": event.slug,
@@ -193,8 +200,9 @@ class VoxbentoOAuthConnectView(EventSettingsPermissionMixin, View):
 
 
 class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
-    def _popup_response(self, url, success=False, error_message="", cancelled=False):
+    def _popup_response(self, url, success=False, error_message="", cancelled=False, popup=""):
         context = {
+            "popup": popup,
             "redirect_url": url,
             "success": success,
             "cancelled": cancelled,
@@ -359,4 +367,4 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
             transaction.on_commit(lambda: _start_setup(event, grant.pk))
 
         messages.success(request, _("VoxBento authorized. Check Services for room and webhook setup."))
-        return self._popup_response(dashboard_url, success=True)
+        return self._popup_response(dashboard_url, success=True, popup=session_data.get("popup", ""))
