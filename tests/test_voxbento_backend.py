@@ -1,6 +1,7 @@
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 
 from interpretation.backends.registry import (
     INTERPRETER_VOXBENTO,
@@ -17,7 +18,13 @@ from interpretation.backends.voxbento_credentials import (
     save_voxbento_credentials,
     voxbento_server_host,
 )
-from interpretation.backends.voxbento_oauth import VoxbentoTemporarilyUnavailable
+from interpretation.backends.voxbento_oauth import (
+    VoxbentoReauthorizationRequired,
+    VoxbentoRoomRejected,
+    VoxbentoTemporarilyUnavailable,
+)
+from interpretation.models import VoxbentoOAuthGrant
+from interpretation.tasks import _do_sync_single_room_to_voxbento, sync_single_room_to_voxbento
 
 
 @pytest.fixture
@@ -119,3 +126,102 @@ def test_an_unusable_base_url_is_an_error_answer(empty_event):
         "interpretation.backends.voxbento_credentials.get_voxbento_server_url", side_effect=VoxbentoError("bad")
     ):
         assert view._make_voxbento_request("GET", "api/v1/x") == (None, False, {"detail": "bad", "status": 400})
+
+
+@pytest.mark.django_db
+def test_do_sync_single_room_422_raises_and_sets_flag(event, connected_room):
+    grant = VoxbentoOAuthGrant.objects.create(event=event)
+    resp = MagicMock(status_code=422, text="Unprocessable")
+    resp.json.return_value = {"detail": "Unsupported language: Persian"}
+    exc = requests.HTTPError(response=resp)
+
+    with patch("interpretation.tasks.sync_room", side_effect=exc):
+        with pytest.raises(VoxbentoRoomRejected, match="Unsupported language: Persian"):
+            _do_sync_single_room_to_voxbento(connected_room.id, event.id, "upsert")
+
+    grant.refresh_from_db()
+    assert grant.room_sync_failed is True
+
+
+@pytest.mark.django_db
+def test_do_sync_single_room_500_retries(event, connected_room):
+    grant = VoxbentoOAuthGrant.objects.create(event=event)
+    resp = MagicMock(status_code=500, text="Internal Server Error")
+    exc = requests.HTTPError(response=resp)
+
+    with patch("interpretation.tasks.sync_room", side_effect=exc):
+        assert _do_sync_single_room_to_voxbento(connected_room.id, event.id, "upsert") is True
+
+    grant.refresh_from_db()
+    assert grant.room_sync_failed is False
+
+
+@pytest.mark.parametrize("failure", [VoxbentoRoomRejected("bad"), VoxbentoReauthorizationRequired("expired")])
+def test_sync_single_room_task_does_not_retry_permanent_failures(failure):
+    with (
+        patch("interpretation.tasks._do_sync_single_room_to_voxbento", side_effect=failure) as mock_sync,
+        patch.object(sync_single_room_to_voxbento, "retry") as mock_retry,
+    ):
+        sync_single_room_to_voxbento(1, 1, "upsert")
+
+    mock_sync.assert_called_once_with(1, 1, "upsert")
+    mock_retry.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_do_sync_single_room_401_raises_reauth(event, connected_room):
+    VoxbentoOAuthGrant.objects.create(event=event)
+    error = VoxbentoReauthorizationRequired("VoxBento rejected the access token", access_token="token")
+
+    with patch("interpretation.tasks.sync_room", side_effect=error):
+        with pytest.raises(VoxbentoReauthorizationRequired) as raised:
+            _do_sync_single_room_to_voxbento(connected_room.id, event.id, "upsert")
+
+    assert raised.value.access_token == "token"
+
+
+@pytest.mark.django_db
+def test_room_interpretation_save_swallows_rejection(connected_room):
+    interpretation = connected_room.interpretation
+    interpretation.source_language = "de"
+
+    with (
+        patch(
+            "interpretation.signals._do_sync_single_room_to_voxbento", side_effect=VoxbentoRoomRejected("bad")
+        ) as mock_sync,
+        patch("interpretation.signals.sync_single_room_to_voxbento.delay") as mock_delay,
+    ):
+        interpretation.save()
+
+    mock_sync.assert_called_once()
+    mock_delay.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_sync_api_returns_400_on_voxbento_room_rejected(organizer_client, event, connected_room):
+    url = (
+        f"/api/v1/organizers/{event.organizer.slug}/events/{event.slug}/rooms/{connected_room.pk}/interpretation/sync/"
+    )
+    with patch(
+        "interpretation.backends.voxbento.VoxbentoBackend.sync_booths",
+        side_effect=VoxbentoRoomRejected("Unsupported language: Persian"),
+    ):
+        response = organizer_client.post(url)
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Unsupported language: Persian"
+
+
+@pytest.mark.django_db
+def test_sync_api_returns_401_on_voxbento_reauth(organizer_client, event, connected_room):
+    url = (
+        f"/api/v1/organizers/{event.organizer.slug}/events/{event.slug}/rooms/{connected_room.pk}/interpretation/sync/"
+    )
+    with patch(
+        "interpretation.backends.voxbento.VoxbentoBackend.sync_booths",
+        side_effect=VoxbentoReauthorizationRequired("VoxBento rejected the access token"),
+    ):
+        response = organizer_client.post(url)
+
+    assert response.status_code == 401
+    assert "VoxBento requires reauthorization" in response.json()["detail"]
