@@ -7,7 +7,6 @@ from django.urls import reverse
 from django.utils.decorators import method_decorator
 from django.utils.translation import gettext_lazy as _
 from django.views import View
-from eventyay.control.permissions import EventPermissionRequiredMixin
 
 from .backends import get_backend, list_available_interpreters
 from .backends.voxbento_api import get_voxbento_event_slug
@@ -28,6 +27,7 @@ from .interpreter_credentials import (
     is_interpreter_configured,
 )
 from .models import RoomInterpretation
+from .permissions import EventSettingsPermissionMixin
 from .room_control import (
     clear_room_interpretation_setup,
     notify_video_room_config_changed,
@@ -147,7 +147,7 @@ class XFrameOptionsSameOriginMixin:
 class InterpretationOverview(
     XFrameOptionsSameOriginMixin,
     InterpretationEnabledMixin,
-    EventPermissionRequiredMixin,
+    EventSettingsPermissionMixin,
     View,
 ):
     """Plugin home: event-level status and quick navigation."""
@@ -279,7 +279,7 @@ class InterpretationOverview(
 class InterpretationInterpreters(
     XFrameOptionsSameOriginMixin,
     InterpretationEnabledMixin,
-    EventPermissionRequiredMixin,
+    EventSettingsPermissionMixin,
     View,
 ):
     """Event-level interpreter sign-in and connection testing."""
@@ -373,7 +373,7 @@ class InterpretationInterpreters(
 class InterpretationRoomSettings(
     XFrameOptionsSameOriginMixin,
     InterpretationEnabledMixin,
-    EventPermissionRequiredMixin,
+    EventSettingsPermissionMixin,
     View,
 ):
     """Per-room interpreter selection and session control."""

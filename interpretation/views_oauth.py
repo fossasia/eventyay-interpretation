@@ -21,13 +21,13 @@ from django.utils.translation import gettext_lazy as _
 from django.views.generic import View
 from eventyay.base.models import Event
 from eventyay.base.settings import GlobalSettingsObject
-from eventyay.control.permissions import EventPermissionRequiredMixin
 
 from interpretation.backends.voxbento_api import generate_voxbento_event_slug, get_voxbento_event_slug
 
 from .backends.voxbento_credentials import get_voxbento_base_url, get_voxbento_server_url
 from .backends.voxbento_oauth import _get_cache_lock
 from .models import VoxbentoOAuthGrant
+from .permissions import EventSettingsPermissionMixin
 from .settings import use_plugin_streams_after_connect
 from .tasks import sync_voxbento_connection
 
@@ -56,7 +56,7 @@ def _revoke_access_token(access_token, base_url, client_id, client_secret):
         logger.warning("Failed to revoke unused VoxBento OAuth token: %s", e)
 
 
-class VoxbentoOAuthConnectView(EventPermissionRequiredMixin, View):
+class VoxbentoOAuthConnectView(EventSettingsPermissionMixin, View):
     permission = "can_change_event_settings"
 
     def get(self, request, *args, **kwargs):
