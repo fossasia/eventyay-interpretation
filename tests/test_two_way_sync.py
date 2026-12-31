@@ -64,6 +64,15 @@ class FakeVoxBento:
         refused = self._check()
         if refused is not None:
             return refused
+        if url.endswith("/rooms"):
+            return self.respond(
+                200,
+                [{"id": key, "display_name": name, "eventyay_room_id": None} for key, name in self.unlinked.items()]
+                + [
+                    {"id": row["room_id"], "display_name": row["name"], "eventyay_room_id": key}
+                    for key, row in self.rooms.items()
+                ],
+            )
         room_id = url.rsplit("/rooms/", 1)[1]
         if room_id.endswith("/booths"):
             room = self.rooms.get(room_id.split("/")[0], {"target_languages": []})
@@ -83,10 +92,11 @@ class FakeVoxBento:
         room = self.rooms.get(room_id)
         if room is None:
             voxbento_id = json.get("room_id")
-            if voxbento_id is not None and self.unlinked.pop(voxbento_id, None) is None:
+            name = self.unlinked.pop(voxbento_id, None)
+            if voxbento_id is not None and name is None:
                 return self.respond(404, {"detail": "No unlinked room with this ID"})
             self.next_id += 1
-            room = {"room_id": voxbento_id or self.next_id, "name": "", "target_languages": []}
+            room = {"room_id": voxbento_id or self.next_id, "name": name or "", "target_languages": []}
         languages = json.get("target_languages", room["target_languages"])
         if self.live & (set(room["target_languages"]) - set(languages)):
             return self.respond(409, {"detail": "French is live"})
@@ -414,6 +424,190 @@ def test_a_room_made_in_voxbento_is_added_once(client, event, grant, voxbento):
 def test_a_room_that_is_gone_again_is_not_added(event, grant, voxbento):
     tasks.add_room_from_voxbento.run(event.pk, 78, "Gone")
     assert not Room.objects.filter(event=event).exists()
+
+
+def test_bulk_sync_finds_unlinked_rooms_even_when_no_webhook_arrived(event, grant, room, voxbento):
+    voxbento.unlinked[77] = "Workshop"
+    with (
+        patch.object(tasks.add_room_from_voxbento, "delay", tasks.add_room_from_voxbento.run),
+        patch.object(tasks.sync_single_room_to_voxbento, "delay", tasks.sync_single_room_to_voxbento.run),
+    ):
+        tasks.sync_all_rooms_to_voxbento.run(event.pk)
+        tasks.sync_all_rooms_to_voxbento.run(event.pk)
+        tasks.add_room_from_voxbento.run(event.pk, 77, "Stale webhook")
+    workshop = Room.objects.get(event=event, is_unscheduled=True)
+    assert str(workshop.name) == "Workshop"
+    assert in_voxbento(voxbento, workshop)["room_id"] == 77
+    assert set(voxbento.rooms) == {str(room.pk), str(workshop.pk)}
+    assert len([put for put in voxbento.puts if put.get("room_id") == 77]) == 1
+
+
+def test_bulk_sync_requires_an_explicit_unlinked_room_id(event, grant, room, voxbento):
+    rows = [
+        {"id": 10, "display_name": "Old server"},
+        {"id": 11, "display_name": "Linked elsewhere", "eventyay_room_id": "99"},
+        {"id": 12, "display_name": "Unknown", "eventyay_room_id": ""},
+        {"id": True, "display_name": "Bad ID", "eventyay_room_id": None},
+        {"id": 0, "display_name": "Bad ID", "eventyay_room_id": None},
+        {"id": 13, "display_name": "Workshop", "eventyay_room_id": None},
+        None,
+    ]
+    with (
+        patch("requests.get", return_value=voxbento.respond(200, rows)),
+        patch.object(tasks.add_room_from_voxbento, "delay") as add,
+    ):
+        tasks.sync_all_rooms_to_voxbento.run(event.pk)
+    add.assert_called_once_with(event.pk, 13, "Workshop")
+    voxbento.later.assert_called_once_with(room.pk, event.pk, "upsert")
+
+
+def test_discovery_timeout_still_syncs_local_rooms(event, grant, room, voxbento):
+    with patch("requests.get", side_effect=requests.Timeout()) as get:
+        tasks.sync_all_rooms_to_voxbento.run(event.pk)
+    get.assert_called_once()
+    voxbento.later.assert_called_once_with(room.pk, event.pk, "upsert")
+
+
+def test_pending_link_is_not_upserted_as_a_second_room(event, grant, voxbento):
+    voxbento.unlinked[77] = "Workshop"
+    with patch("requests.put", side_effect=requests.Timeout()), pytest.raises(requests.Timeout):
+        room_sync.link_new_room(event, 77, "Workshop")
+    shell = Room.objects.get(event=event)
+    sync(shell)
+    assert not voxbento.rooms
+    with (
+        patch.object(tasks.add_room_from_voxbento, "delay", tasks.add_room_from_voxbento.run),
+        patch.object(tasks.sync_single_room_to_voxbento, "delay", tasks.sync_single_room_to_voxbento.run),
+    ):
+        tasks.sync_all_rooms_to_voxbento.run(event.pk)
+    assert in_voxbento(voxbento, shell)["room_id"] == 77
+    assert Room.objects.filter(event=event).count() == 1
+
+
+def test_late_creation_does_not_rename_voxbento_or_import_after_disconnect(event, grant, voxbento):
+    voxbento.unlinked[77] = "New name"
+    with patch.object(tasks.sync_single_room_to_voxbento, "delay", tasks.sync_single_room_to_voxbento.run):
+        tasks.add_room_from_voxbento.run(event.pk, 77, "Old name")
+    room = Room.objects.get(event=event)
+    assert str(room.name) == in_voxbento(voxbento, room)["name"] == "New name"
+    grant.is_disconnected = True
+    grant.save()
+    voxbento.unlinked[81] = "Late"
+    tasks.sync_all_rooms_to_voxbento.run(event.pk)
+    tasks.add_room_from_voxbento.run(event.pk, 81, "Late")
+    assert Room.objects.filter(event=event).count() == 1
+    voxbento.later.assert_not_called()
+
+
+def test_sync_preserves_booths_without_ai_captions(synced_room, voxbento):
+    in_voxbento(voxbento, synced_room)["interpreter_only_languages"] = ["fr"]
+    RoomInterpretation.objects.filter(room=synced_room).update(
+        target_languages=["fr", "de"],
+        enable_translation=True,
+        translation_provider="openai",
+        translation_model="test",
+        **WHISPER,
+    )
+    sync(synced_room)
+    assert voxbento.puts[-1]["interpreter_only_languages"] == ["fr"]
+    assert voxbento.puts[-1]["target_languages"] == ["de", "fr"]
+    assert voxbento.puts[-1]["enable_translation"] is True
+
+
+def test_reused_remote_id_does_not_resurrect_a_removed_room(client, event, grant, voxbento):
+    with (
+        patch.object(tasks.add_room_from_voxbento, "delay", tasks.add_room_from_voxbento.run),
+        patch.object(tasks.sync_single_room_to_voxbento, "delay", tasks.sync_single_room_to_voxbento.run),
+    ):
+        voxbento.unlinked[77] = "Before"
+        tasks.add_room_from_voxbento.run(event.pk, 77, "Before")
+        original = Room.objects.get(event=event)
+        voxbento.rooms.clear()
+        sync(original)
+        assert "voxbento_room_id" not in interpretation_of(original).backend_config
+        # Previous plugin versions retained that ID on rooms without booths.
+        RoomInterpretation.objects.filter(room=original).update(backend_config={"voxbento_room_id": "77"})
+        voxbento.unlinked[77] = "After"
+        webhook(client, event, "room.created", room_id=77, eventyay_room_id=None, name="After")
+    new = Room.objects.filter(event=event).exclude(pk=original.pk).get()
+    assert in_voxbento(voxbento, new)["room_id"] == 77
+    assert interpretation_of(original).voxbento_state["removed"] is True
+
+
+def test_unmapped_booth_does_not_change_a_room_linked_elsewhere(client, synced_room, voxbento):
+    assert in_voxbento(voxbento, synced_room)["room_id"] != synced_room.pk
+    with patch.object(tasks.sync_all_rooms_to_voxbento, "delay"):
+        webhook(
+            client,
+            synced_room.event,
+            "booth.transcription.started",
+            booth_id=f"{synced_room.event.slug}-{synced_room.pk}-fr",
+            session_id="other",
+        )
+    assert interpretation_of(synced_room).status == RoomInterpretation.STATUS_IDLE
+
+
+@pytest.mark.parametrize("interpreter", ["manual", "susi"])
+def test_unmapped_booth_cannot_take_over_another_service(client, event, grant, room, voxbento, interpreter):
+    with room_sync.paused_sync():
+        RoomInterpretation.objects.create(room=room, interpreter=interpreter, room_enabled=True)
+    with patch.object(tasks.sync_all_rooms_to_voxbento, "delay"):
+        webhook(client, event, "booth.transcription.started", booth_id=f"{event.slug}-{room.pk}-fr", session_id="other")
+    row = interpretation_of(room)
+    assert (row.status, row.backend_config, row.backend_session_id) == (RoomInterpretation.STATUS_IDLE, {}, "")
+
+
+@pytest.mark.parametrize("delivered", [False, True])
+def test_unlinked_room_can_reuse_a_locally_deleted_rooms_id(client, synced_room, voxbento, delivered):
+    event = synced_room.event
+    remote_id = in_voxbento(voxbento, synced_room)["room_id"]
+    synced_room.deleted = True
+    synced_room.save()
+    with patch("requests.delete", return_value=voxbento.respond(204, {})):
+        tasks.sync_single_room_to_voxbento.run(synced_room.pk, event.pk, "delete")
+    voxbento.rooms.clear()
+    voxbento.unlinked[remote_id] = "New room"
+    with (
+        patch.object(tasks.add_room_from_voxbento, "delay", tasks.add_room_from_voxbento.run),
+        patch.object(tasks.sync_single_room_to_voxbento, "delay", tasks.sync_single_room_to_voxbento.run),
+    ):
+        if delivered:
+            webhook(client, event, "room.created", room_id=remote_id, eventyay_room_id=None, name="New room")
+            assert not voxbento.unlinked
+        tasks.sync_all_rooms_to_voxbento.run(event.pk)
+    new = Room.objects.get(event=event, deleted=False)
+    assert new.pk != synced_room.pk
+    assert in_voxbento(voxbento, new)["room_id"] == remote_id
+
+
+def test_a_successful_put_for_a_different_room_is_not_a_link(event, grant, voxbento):
+    with patch("requests.put", return_value=voxbento.respond(200, {"room_id": 91})):
+        tasks.add_room_from_voxbento.run(event.pk, 77, "Unlinked")
+    assert not Room.objects.filter(event=event).exists()
+    voxbento.later.assert_not_called()
+
+
+def test_import_keeps_same_named_rooms_distinct(event, grant, room, voxbento):
+    voxbento.unlinked[77] = str(room.name)
+    with patch.object(tasks.sync_single_room_to_voxbento, "delay", tasks.sync_single_room_to_voxbento.run):
+        tasks.add_room_from_voxbento.run(event.pk, 77, str(room.name))
+    new = Room.objects.filter(event=event).exclude(pk=room.pk).get()
+    assert str(new.name) == in_voxbento(voxbento, new)["name"] == "Main Stage (VoxBento)"
+
+
+def test_missing_remote_room_spares_an_edited_placeholder(event, grant, voxbento):
+    def changed(*args, **kwargs):
+        room = Room.objects.get(event=event)
+        with room_sync.paused_sync():
+            room.name = "A local edit"
+            room.save()
+        return voxbento.respond(404, {})
+
+    with patch("requests.put", side_effect=changed):
+        tasks.add_room_from_voxbento.run(event.pk, 77, "Original")
+    saved = Room.objects.get(event=event)
+    assert str(saved.name) == "A local edit"
+    assert not interpretation_of(saved).voxbento_state.get("linking")
 
 
 @pytest.mark.parametrize(

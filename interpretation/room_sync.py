@@ -301,15 +301,16 @@ def forget_room(event: Event, room: Room, local: dict, saved: dict, plugin_strea
         # The video room settings keep their languages. Only a change to them makes the room again.
         kept = [] if plugin_streams else local["target_languages"]
         changes = {"voxbento_state": {"removed": True, "languages": kept}}
-        if row.interpreter == RoomInterpretation.INTERPRETER_VOXBENTO:
+        if "voxbento_room_id" in (row.backend_config or {}):
             config = dict(row.backend_config or {})
             config.pop("voxbento_room_id", None)
+            changes["backend_config"] = config
+        if row.interpreter == RoomInterpretation.INTERPRETER_VOXBENTO:
             changes.update(
                 room_enabled=False,
                 target_languages=[],
                 language_streams=[],
                 backend_session_id="",
-                backend_config=config,
                 status=RoomInterpretation.STATUS_IDLE,
             )
         RoomInterpretation.objects.filter(pk=row.pk).update(**changes)
@@ -450,17 +451,31 @@ def sync_room(event: Event, room: Room, being_saved: bool = False) -> bool:
                     continue
                 synced = None
 
+        if saved.get("linking") and (
+            remote is None or str(response.get("room_id")) != str(interpretation.backend_config.get("voxbento_room_id"))
+        ):
+            # An interrupted link must be retried by ID, never upserted as a new remote room.
+            return True
         if remote is None:
             merged = dict(local)
         else:
             theirs = _without_own_echo(remote, sent, synced) if synced and sent else remote
             merged = merge(local, theirs, synced)
+            if saved.get("linking") and room.version == saved.get("initial_version") and not being_saved:
+                # A delayed room.created notification can predate a rename in VoxBento.
+                if not event.rooms.filter(deleted=False, name__iexact=remote["name"]).exclude(pk=room.pk).exists():
+                    merged["name"] = remote["name"]
             if not plugin_streams:
                 merged["target_languages"] = local["target_languages"]
         # Only the room itself tells whether it is live, not the answer to a change. Older versions don't say it.
         is_live = response.get("is_live")
         changes = _changes(merged, remote)
         if changes:
+            if "target_languages" in changes and response.get("interpreter_only_languages"):
+                # Keep existing interpreter booths out of AI translation when editing other languages.
+                changes["interpreter_only_languages"] = sorted(
+                    set(changes["target_languages"]).intersection(response["interpreter_only_languages"])
+                )
             response = sync_voxbento_room(event, room.pk, changes)
             if response.get("error") == 409:
                 if remote is not None:
@@ -476,7 +491,7 @@ def sync_room(event: Event, room: Room, being_saved: bool = False) -> bool:
                 return True
             if not response:
                 return True  # not connected
-            sent = {key: merged[key] for key in changes}
+            sent = {key: merged[key] for key in changes if key in merged}
         if _save(event, room, local, merged, response, plugin_streams, being_saved, is_live):
             return True
         if not being_saved:
@@ -493,12 +508,31 @@ def link_new_room(event: Event, voxbento_room_id: int, name: str) -> Room | None
     name = name.strip()[:MAX_NAME_LENGTH] or f"VoxBento {voxbento_room_id}"
     with transaction.atomic():
         # Holds back a second webhook about the same room.
-        grant = VoxbentoOAuthGrant.objects.select_for_update().filter(event=event, is_disconnected=False).first()
-        if grant is None:
+        grant = (
+            VoxbentoOAuthGrant.objects.select_for_update()
+            .filter(
+                event=event,
+                is_disconnected=False,
+                needs_reauth=False,
+                event_provisioned=True,
+                event_provisioning_failed=False,
+            )
+            .first()
+        )
+        if grant is None or not grant.access_token:
             return None
-        room = Room.objects.filter(
-            event=event, deleted=False, interpretation__backend_config__voxbento_room_id=str(voxbento_room_id)
-        ).first()
+        # Tombstones on either side can still carry this ID. A new link is conditional
+        # on the remote room still being unlinked, even if a delivery predates a deletion.
+        room = (
+            Room.objects.filter(
+                event=event,
+                deleted=False,
+                interpretation__backend_config__voxbento_room_id=str(voxbento_room_id),
+                interpretation__voxbento_state__removed__isnull=True,
+            )
+            .select_related("interpretation")
+            .first()
+        )
         if room is not None and not room.interpretation.voxbento_state.get("linking"):
             # Linked and synced already. The webhook's name may be older than the room's, so the sync compares.
             return room
@@ -514,18 +548,46 @@ def link_new_room(event: Event, voxbento_room_id: int, name: str) -> Room | None
                     RoomInterpretation(
                         room=room,
                         backend_config={"voxbento_room_id": str(voxbento_room_id)},
-                        voxbento_state={"linking": True},
+                        voxbento_state={"linking": True, "initial_version": room.version},
                     )
                 ]
             )
-        name = room_name(event, room)
     try:
-        sync_voxbento_room(event, room.pk, {"room_id": voxbento_room_id, "name": name})
+        # Send only the link. The subsequent read gets the current name and languages.
+        result = sync_voxbento_room(event, room.pk, {"room_id": voxbento_room_id})
     except requests.HTTPError as e:
-        if e.response is not None and e.response.status_code == 404:
-            # Deleted or linked to another room in the meantime, so don't leave an empty room behind.
-            with paused_sync():
-                room.delete()
-            return None
-        raise
-    return room
+        if e.response is None or e.response.status_code != 404:
+            raise
+    else:
+        if not result or result.get("error"):
+            return None  # Interrupted. Keep the pending link for the next check.
+        if str(result.get("room_id")) == str(voxbento_room_id):
+            return room
+        # An occupied external ID takes precedence over the requested link in VoxBento.
+        logger.warning("VoxBento room %s did not link to room %s of event %s", voxbento_room_id, room.pk, event.pk)
+
+    # Only remove an untouched placeholder. Someone may have scheduled or edited it during the PUT.
+    with transaction.atomic(), paused_sync():
+        row = RoomInterpretation.objects.select_for_update().filter(room=room).first()
+        if row and row.voxbento_state.get("linking"):
+            placeholder = (
+                Room.objects.select_for_update()
+                .filter(
+                    event=event,
+                    pk=room.pk,
+                    is_unscheduled=True,
+                    version=row.voxbento_state.get("initial_version"),
+                )
+                .first()
+            )
+            if placeholder and not row.room_enabled and row.interpreter == RoomInterpretation.INTERPRETER_NONE:
+                placeholder.delete()
+            else:
+                # Keep an edited room eligible for ordinary outbound sync.
+                RoomInterpretation.objects.filter(pk=row.pk).update(
+                    voxbento_state={},
+                    backend_config={
+                        key: value for key, value in row.backend_config.items() if key != "voxbento_room_id"
+                    },
+                )
+    return None
