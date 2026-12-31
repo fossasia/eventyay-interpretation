@@ -1,11 +1,14 @@
 """OAuth callbacks bind both local identity and token exchange to the initiating event."""
 
+from __future__ import annotations
+
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+import redis.exceptions
 import requests
 from django.urls import reverse
 from eventyay.base.models import Event, Organizer
@@ -136,6 +139,7 @@ def test_connect_requests_all_permissions_at_the_configured_origin(organizer_cli
         reverse("plugins:interpretation:oauth_connect", kwargs={"organizer": event.organizer.slug, "event": event.slug})
     )
     url = urlparse(response["Location"])
+    assert (url.scheme, url.netloc) == ("https", "voxbento.example.com")
     assert url.path == "/oauth/authorize"
     query = parse_qs(url.query)
     assert query["require_all_scopes"] == ["true"]
@@ -199,9 +203,16 @@ def test_incomplete_exchange_preserves_working_setup(
         assert post.call_args.kwargs["data"]["token"] == "unused"
 
 
+@pytest.mark.parametrize("release_fails", [False, True])
 def test_reconnect_retires_only_the_replaced_grant_after_save(
-    organizer_client, event, attempt, django_capture_on_commit_callbacks
+    organizer_client, event, attempt, django_capture_on_commit_callbacks, release_fails
 ):
+    @contextmanager
+    def lock():
+        yield
+        if release_fails:
+            raise redis.exceptions.LockNotOwnedError("Lease expired after save")
+
     grant = VoxbentoOAuthGrant.objects.create(
         event=event,
         access_token="working",
@@ -217,6 +228,7 @@ def test_reconnect_retires_only_the_replaced_grant_after_save(
     response = Mock()
     response.json.return_value = {"event": event.slug, "access_token": "replacement", "refresh_token": "renew"}
     with (
+        patch("interpretation.views_oauth._get_cache_lock", return_value=lock()),
         patch("interpretation.views_oauth.requests.post", side_effect=[response, requests.Timeout()]) as post,
         patch("interpretation.views_oauth.sync_voxbento_connection.delay") as sync,
     ):
@@ -235,12 +247,16 @@ def test_reconnect_retires_only_the_replaced_grant_after_save(
 
 
 def test_broker_failure_reports_pending_setup_not_failed_authorization(organizer_client, event, attempt):
+    def refresh_and_fail(event_id):
+        VoxbentoOAuthGrant.objects.filter(event_id=event_id).update(access_token="rotated")
+        raise ConnectionError("private")
+
     response = Mock()
     response.json.return_value = {"access_token": "replacement", "refresh_token": "renew"}
     with (
         patch("interpretation.views_oauth.requests.post", return_value=response),
         patch("interpretation.views_oauth.transaction.on_commit", side_effect=lambda callback: callback()),
-        patch("interpretation.views_oauth.sync_voxbento_connection.delay", side_effect=ConnectionError("private")),
+        patch("interpretation.views_oauth.sync_voxbento_connection.delay", side_effect=refresh_and_fail),
     ):
         popup = callback(organizer_client, attempt, code="code")
     assert popup.context["success"]

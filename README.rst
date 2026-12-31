@@ -39,7 +39,8 @@ Enable the plugin, then open *Video → Interpretation → Services*. Review you
 the active members who can change this event's settings are added as VoxBento event owners. Removing access in
 eventyay does not remove those roles in VoxBento.
 
-Choose *Connect* and check the account and event before approving. If needed, choose *Switch account* in VoxBento.
+Choose *Connect* and check the account and event before approving. On the VoxBento authorization page,
+choose *Switch account* if you see the wrong account.
 After authorization, check Services for room and webhook setup. A cancelled or incomplete authorization leaves
 the current connection in place.
 

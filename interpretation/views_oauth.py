@@ -85,16 +85,20 @@ def _grant_values(data: dict, event: Event) -> dict:
     }
 
 
-def _start_setup(event: Event, token: str) -> None:
+def _start_setup(event: Event, grant_id: int) -> None:
     try:
         sync_voxbento_connection.delay(event.pk)
     except (OperationalError, OSError, redis.exceptions.RedisError):
         logger.warning("Could not queue VoxBento setup for event %s", event.pk)
-        with scope(event=event), transaction.atomic():
-            current = VoxbentoOAuthGrant.objects.select_for_update().filter(event=event).first()
-            if current and current.access_token == token and not current.event_provisioned:
-                current.event_provisioning_failed = True
-                current.save(update_fields=["event_provisioning_failed"])
+        # A token can rotate while the event-level setup is being queued.
+        with scope(event=event):
+            VoxbentoOAuthGrant.objects.filter(
+                pk=grant_id,
+                event=event,
+                is_disconnected=False,
+                needs_reauth=False,
+                event_provisioned=False,
+            ).update(event_provisioning_failed=True)
 
 
 def generate_pkce():
@@ -316,36 +320,43 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
             return self._popup_response(dashboard_url, success=False, error_message=msg)
 
         with scope(event=event):
+            saved = False
             try:
                 values = _grant_values(data, event)
                 existing = VoxbentoOAuthGrant.objects.filter(event=event).first()
                 key = existing.pk if existing else f"new:{event.pk}"
-                with _get_cache_lock(f"voxbento:refresh:{key}", timeout=10, blocking_timeout=32), transaction.atomic():
-                    grant, _created = VoxbentoOAuthGrant.objects.select_for_update().get_or_create(event=event)
-                    previous = grant.access_token
-                    for field, value in values.items():
-                        setattr(grant, field, value)
-                    grant.save(update_fields=list(values))
-                    use_plugin_streams_after_connect(event)
+                with _get_cache_lock(f"voxbento:refresh:{key}", timeout=10, blocking_timeout=32):
+                    with transaction.atomic():
+                        grant, _created = VoxbentoOAuthGrant.objects.select_for_update().get_or_create(event=event)
+                        previous = grant.access_token
+                        for field, value in values.items():
+                            setattr(grant, field, value)
+                        grant.save(update_fields=list(values))
+                        use_plugin_streams_after_connect(event)
+                    saved = True
             except (VoxbentoError, redis.exceptions.RedisError, DatabaseError) as exc:
-                # An old server may grant a subset even when all permissions were requested.
-                token = data.get("access_token") if isinstance(data, dict) else None
-                if isinstance(token, str) and token and not isinstance(exc, DatabaseError):
-                    current = VoxbentoOAuthGrant.objects.filter(event=event).first()
-                    if not current or current.access_token != token:
-                        revoke_voxbento_token(voxbento_base, token, event.pk)
-                msg = (
-                    str(exc)
-                    if isinstance(exc, VoxbentoError)
-                    else _("Could not save the connection. Please try again.")
-                )
-                messages.error(request, msg)
-                return self._popup_response(dashboard_url, success=False, error_message=msg)
+                if saved:
+                    # The Redis lease expired on exit. The database already accepted the replacement.
+                    logger.warning("Could not release the VoxBento connection lock for event %s", event.pk)
+                else:
+                    # An old server may grant a subset even when all permissions were requested.
+                    token = data.get("access_token") if isinstance(data, dict) else None
+                    if isinstance(token, str) and token and not isinstance(exc, DatabaseError):
+                        current = VoxbentoOAuthGrant.objects.filter(event=event).first()
+                        if not current or current.access_token != token:
+                            revoke_voxbento_token(voxbento_base, token, event.pk)
+                    msg = (
+                        str(exc)
+                        if isinstance(exc, VoxbentoError)
+                        else _("Could not save the connection. Please try again.")
+                    )
+                    messages.error(request, msg)
+                    return self._popup_response(dashboard_url, success=False, error_message=msg)
 
             # A replacement has its own token pair. Revoke the previous pair only once the new one is durable.
             if previous and previous != grant.access_token:
                 transaction.on_commit(lambda: revoke_voxbento_token(voxbento_base, previous, event.pk))
-            transaction.on_commit(lambda: _start_setup(event, grant.access_token))
+            transaction.on_commit(lambda: _start_setup(event, grant.pk))
 
         messages.success(request, _("VoxBento authorized. Check Services for room and webhook setup."))
         return self._popup_response(dashboard_url, success=True)
