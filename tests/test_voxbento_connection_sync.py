@@ -41,6 +41,10 @@ def connect(grant):
         with (
             patch("interpretation.backends.voxbento_api.get_voxbento_base_url", return_value="https://voxbento.test"),
             patch("interpretation.backends.voxbento_api.requests.post", side_effect=post),
+            # On a 400 the plugin asks older servers which events they support, then tries once more.
+            patch(
+                "interpretation.backends.voxbento_api.requests.get", return_value=_response(200, b'["room.created"]')
+            ),
             patch("interpretation.tasks.sync_all_rooms_to_voxbento.delay") as sync_rooms,
             patch.object(sync_voxbento_connection, "retry", side_effect=Retry()) as retry,
         ):
