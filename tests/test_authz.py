@@ -2,6 +2,7 @@
 
 import pytest
 from django.contrib.auth import get_user_model
+from django.urls import reverse
 
 pytestmark = pytest.mark.django_db
 
@@ -54,6 +55,21 @@ def test_restricted_user_denied_dashboard(restricted_client, dashboard_url):
     response = restricted_client.get(dashboard_url)
 
     assert response.status_code in {403, 302}
+
+
+@pytest.mark.parametrize("page", ["dashboard", "interpreters", "rooms", "oauth_connect"])
+def test_a_member_without_the_settings_permission_is_told_what_is_missing(restricted_client, event, page):
+    url = reverse(f"plugins:interpretation:{page}", kwargs={"organizer": event.organizer.slug, "event": event.slug})
+
+    response = restricted_client.get(url)
+
+    assert response.status_code == 403
+    content = response.content.decode()
+    assert "Can change event settings" in content
+    assert "restricted@example.com" in content
+    # The Video organizer area shows these pages in a frame.
+    assert response["X-Frame-Options"] == "SAMEORIGIN"
+    assert "frame-ancestors 'self'" in response["Content-Security-Policy"]
 
 
 def test_restricted_user_denied_interpretation_streams_api(restricted_client, event, room):
