@@ -21,11 +21,12 @@ from django.utils.translation import gettext_lazy as _
 from django.views.generic import View
 from eventyay.base.models import Event
 from eventyay.base.settings import GlobalSettingsObject
-from eventyay.control.permissions import EventPermissionRequiredMixin
 
-from .backends.voxbento_credentials import get_voxbento_base_url
+from .backends.voxbento_credentials import get_voxbento_base_url, get_voxbento_server_url
 from .backends.voxbento_oauth import _get_cache_lock
 from .models import VoxbentoOAuthGrant
+from .permissions import EventSettingsPermissionMixin
+from .settings import use_plugin_streams_after_connect
 from .tasks import sync_voxbento_connection
 
 logger = logging.getLogger(__name__)
@@ -38,7 +39,7 @@ def generate_pkce():
     return verifier, challenge
 
 
-class VoxbentoOAuthConnectView(EventPermissionRequiredMixin, View):
+class VoxbentoOAuthConnectView(EventSettingsPermissionMixin, View):
     permission = "can_change_event_settings"
 
     def get(self, request, *args, **kwargs):
@@ -210,7 +211,7 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
         redirect_uri = redirect_uri.split("?")[0]  # Strip automatically appended ?event= kwargs
 
         try:
-            voxbento_base = get_voxbento_base_url(event)
+            voxbento_base = get_voxbento_server_url(event)
         except Exception as e:
             msg = str(e)
             messages.error(request, msg)
@@ -276,6 +277,7 @@ class VoxbentoOAuthCallbackView(LoginRequiredMixin, View):
                     grant.save()
 
             # Keep the old webhook: VoxBento hands it back for the same URL, and other events may share it.
+            use_plugin_streams_after_connect(event)
             transaction.on_commit(lambda: sync_voxbento_connection.delay(event.id))
             messages.success(request, _("Successfully connected to VoxBento!"))
 
