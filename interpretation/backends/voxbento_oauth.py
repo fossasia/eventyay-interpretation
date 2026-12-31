@@ -1,10 +1,15 @@
+from __future__ import annotations
+
+import contextlib
 import logging
 from datetime import timedelta
 
 import redis.exceptions
 import requests
 from django.core.cache import cache
+from django.db import transaction
 from django.utils import timezone
+from django_scopes import scope
 
 from ..models import VoxbentoOAuthGrant
 from .voxbento_credentials import get_voxbento_server_url
@@ -61,9 +66,6 @@ def call_voxbento_refresh(refresh_token, base_url):
     return data
 
 
-import contextlib
-
-
 @contextlib.contextmanager
 def _get_cache_lock(lock_key, timeout=10, blocking_timeout=8):
     if hasattr(cache, "lock"):
@@ -105,9 +107,7 @@ def get_valid_access_token(grant_id):
                 expires_in = new_tokens.get("expires_in", 3600)
                 expires_at = timezone.now() + timedelta(seconds=expires_in)
 
-                from django.db import transaction
-
-                with transaction.atomic():
+                with scope(event=grant.event), transaction.atomic():
                     current_grant = type(grant).objects.select_for_update().filter(id=grant.id).first()
                     if not current_grant or current_grant.is_disconnected:
                         updated = 0
@@ -171,8 +171,17 @@ def get_valid_access_token(grant_id):
                 return grant.access_token
 
             except VoxbentoReauthorizationRequired:
-                grant.needs_reauth = True
-                grant.save(update_fields=["needs_reauth"])
+                # A reconnect may already have replaced and revoked the pair we tried to refresh.
+                with scope(event=grant.event), transaction.atomic():
+                    current = VoxbentoOAuthGrant.objects.select_for_update().filter(pk=grant.pk).first()
+                    if (
+                        current
+                        and not current.is_disconnected
+                        and current.access_token == initial_access_token
+                        and current.refresh_token == initial_refresh_token
+                    ):
+                        current.needs_reauth = True
+                        current.save(update_fields=["needs_reauth"])
                 raise
 
     except redis.exceptions.LockError:
