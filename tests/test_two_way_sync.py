@@ -13,6 +13,7 @@ import pytest
 import requests
 from django.urls import reverse
 from django.utils import timezone
+from django_scopes import scope
 from eventyay.base.models import Room
 from i18nfield.strings import LazyI18nString
 
@@ -311,6 +312,25 @@ def test_a_room_deleted_in_voxbento_is_switched_off_and_not_made_again(synced_ro
 
     enable(synced_room, "German")
     assert in_voxbento(voxbento, synced_room)["target_languages"] == ["de"]
+
+
+def test_sync_keeps_recent_presence_until_the_room_is_removed(synced_room, voxbento):
+    with scope(event=synced_room.event):
+        row = interpretation_of(synced_room)
+        recent = time.time() - 15
+        RoomInterpretation.objects.filter(pk=row.pk).update(
+            voxbento_state={**row.voxbento_state, "interpreter_events": {"fr:p1": recent, "fr:p2": recent - 3600}},
+            backend_config={**row.backend_config, "active_interpreters": [{"participant_id": "p1"}]},
+        )
+        sync(synced_room)
+        row.refresh_from_db()
+        assert row.voxbento_state["interpreter_events"] == {"fr:p1": recent}
+        assert row.backend_config["active_interpreters"] == [{"participant_id": "p1"}]
+        voxbento.rooms.clear()
+        sync(synced_room)
+        row.refresh_from_db()
+        assert "interpreter_events" not in row.voxbento_state
+        assert "active_interpreters" not in row.backend_config
 
 
 def test_deleting_and_restoring_a_room_here(synced_room, voxbento, django_capture_on_commit_callbacks):

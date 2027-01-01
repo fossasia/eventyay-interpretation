@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import hashlib
 import hmac
 import json
@@ -6,13 +8,16 @@ import time
 
 from django.db import transaction
 from django.http import HttpResponse, JsonResponse
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_exempt
 from django.views.generic import View
+from django_scopes import scope
 from eventyay.base.models import Room
 
-from .models import VoxbentoOAuthGrant
-from .room_sync import paused_sync
+from .models import RoomInterpretation, VoxbentoOAuthGrant
+from .room_sync import PRESENCE_HISTORY_SECONDS, paused_sync, recent_interpreter_events
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +98,7 @@ class VoxbentoWebhookReceiverView(View):
             "booth.transcription.started": self.handle_transcription_started,
             "booth.transcription.stopped": self.handle_transcription_stopped,
             "booth.interpreter.joined": self.handle_interpreter_joined,
+            "booth.interpreter.left": self.handle_interpreter_left,
             "room.created": self.handle_room_changed,
             "room.updated": self.handle_room_changed,
             "room.deleted": self.handle_room_changed,
@@ -246,10 +252,6 @@ class VoxbentoWebhookReceiverView(View):
         if not room or not hasattr(room, "interpretation"):
             return
 
-        from django.db import transaction
-
-        from interpretation.models import RoomInterpretation
-
         with transaction.atomic():
             interp = RoomInterpretation.objects.select_for_update().get(id=room.interpretation.id)
             interp.status = interp.STATUS_RUNNING
@@ -280,10 +282,6 @@ class VoxbentoWebhookReceiverView(View):
         room = self._get_room_from_booth_id(event, data.get("booth_id"))
         if not room or not hasattr(room, "interpretation"):
             return
-
-        from django.db import transaction
-
-        from interpretation.models import RoomInterpretation
 
         with transaction.atomic():
             interp = RoomInterpretation.objects.select_for_update().get(id=room.interpretation.id)
@@ -332,25 +330,71 @@ class VoxbentoWebhookReceiverView(View):
         self.handle_live_changed(event, data)
 
     def handle_interpreter_joined(self, event, data):
-        room = self._get_room_from_booth_id(event, data.get("booth_id"))
-        if not room or not hasattr(room, "interpretation"):
+        self._update_interpreter(event, data, joined=True)
+
+    def handle_interpreter_left(self, event, data):
+        self._update_interpreter(event, data, joined=False)
+
+    def _update_interpreter(self, event, data, *, joined):
+        booth_id = data.get("booth_id")
+        participant_id = data.get("participant_id")
+        if not isinstance(booth_id, str) or not isinstance(participant_id, str) or not participant_id:
+            return
+        parts = booth_id.rsplit("-", 2)
+        if len(parts) != 3 or parts[0] != event.slug:
+            return
+        code = parts[-1]
+
+        # Signed retries have a fresh delivery time. Order them by the original booth event.
+        when = data.get("occurred_at")
+        try:
+            occurred = parse_datetime(when) if when is not None else timezone.now()
+        except (ValueError, TypeError):
+            return
+        if (
+            not occurred
+            or timezone.is_naive(occurred)
+            or occurred.timestamp() <= time.time() - PRESENCE_HISTORY_SECONDS
+        ):
             return
 
-        from django.db import transaction
-
-        from interpretation.models import RoomInterpretation
-
-        participant = {
-            "participant_id": data.get("participant_id"),
-            "display_name": data.get("display_name"),
-            "language": data.get("language"),
-        }
-        with transaction.atomic():
-            interp = RoomInterpretation.objects.select_for_update().get(id=room.interpretation.id)
+        with scope(event=event), transaction.atomic():
+            room = self._get_room_from_booth_id(event, booth_id)
+            if not room or room.deleted:
+                return
+            interp = RoomInterpretation.objects.select_for_update().filter(room=room).first()
+            if (
+                interp is None
+                or interp.interpreter
+                not in (RoomInterpretation.INTERPRETER_NONE, RoomInterpretation.INTERPRETER_VOXBENTO)
+                or interp.voxbento_state.get("removed")
+            ):
+                return
+            recent = recent_interpreter_events(interp)
+            key = f"{code}:{participant_id}"
+            if recent.get(key, 0) >= occurred.timestamp():
+                return
+            recent[key] = occurred.timestamp()
             config = dict(interp.backend_config or {})
-            active = config.get("active_interpreters", [])
-            # Avoid exact duplicates
-            if participant not in active:
-                interp.backend_config = {**config, "active_interpreters": [*active, participant]}
-                with paused_sync():
-                    interp.save(update_fields=["backend_config"])
+            # Legacy entries have no language code. Participant IDs can be reused in different booths.
+            previous = config.get("active_interpreters")
+            active = [
+                item
+                for item in (previous if isinstance(previous, list) else [])
+                if isinstance(item, dict)
+                and (item.get("participant_id") != participant_id or item.get("language_code", code) != code)
+            ]
+            if joined:
+                active.append(
+                    {
+                        "participant_id": participant_id,
+                        "display_name": data.get("display_name"),
+                        "language": data.get("language") or code,
+                        "language_code": code,
+                    }
+                )
+            # Presence changes never need to publish room configuration back to VoxBento.
+            RoomInterpretation.objects.filter(pk=interp.pk).update(
+                backend_config={**config, "active_interpreters": active},
+                voxbento_state={**interp.voxbento_state, "interpreter_events": recent},
+            )

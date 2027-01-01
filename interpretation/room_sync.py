@@ -10,6 +10,7 @@ number of syncs: a webhook that arrives twice, late or as the echo of our own re
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -210,6 +211,19 @@ def _fill_legacy_urls(room: Room, urls: dict[str, str]) -> None:
         Room.objects.filter(pk=room.pk).update(module_config=room.module_config)
 
 
+PRESENCE_HISTORY_SECONDS = 3600
+
+
+def recent_interpreter_events(row: RoomInterpretation) -> dict[str, float]:
+    """Keep ordering information for one hour, beyond VoxBento's half-hour retry window."""
+    cutoff = time.time() - PRESENCE_HISTORY_SECONDS
+    return {
+        key: timestamp
+        for key, timestamp in row.voxbento_state.get("interpreter_events", {}).items()
+        if timestamp > cutoff
+    }
+
+
 def _save(
     event: Event,
     room: Room,
@@ -264,6 +278,8 @@ def _save(
             config = {**(row.backend_config or {}), "voxbento_room_id": voxbento_room_id}
             changes.update({"backend_session_id": voxbento_room_id, "backend_config": config})
         changes["voxbento_state"] = {"synced": agreed}
+        if recent := recent_interpreter_events(row):
+            changes["voxbento_state"]["interpreter_events"] = recent
         changes = {key: value for key, value in changes.items() if getattr(row, key) != value}
         if changes:
             RoomInterpretation.objects.filter(pk=row.pk).update(**changes)
@@ -304,6 +320,7 @@ def forget_room(event: Event, room: Room, local: dict, saved: dict, plugin_strea
         if row.interpreter == RoomInterpretation.INTERPRETER_VOXBENTO:
             config = dict(row.backend_config or {})
             config.pop("voxbento_room_id", None)
+            config.pop("active_interpreters", None)
             changes.update(
                 room_enabled=False,
                 target_languages=[],

@@ -1,5 +1,7 @@
 """Tests for the VoxBento webhook receiver."""
 
+from __future__ import annotations
+
 import ast
 import hashlib
 import hmac
@@ -7,12 +9,15 @@ import importlib
 import inspect
 import json
 import time
+from datetime import timedelta
 from unittest.mock import patch
 
 import pytest
 from django.urls import reverse
+from django.utils import timezone
 
 from interpretation import views_webhooks
+from interpretation.backends.voxbento_api import WEBHOOK_EVENT_TYPES
 from interpretation.models import RoomInterpretation, VoxbentoOAuthGrant
 
 pytestmark = pytest.mark.django_db
@@ -104,6 +109,69 @@ def test_interpreter_joined_returns_ok(client, event, connected_room, interpreta
     interpretation.refresh_from_db()
     assert response.status_code == 200
     assert interpretation.backend_config["active_interpreters"][0]["participant_id"] == "p1"
+
+
+@pytest.mark.parametrize("previous", [None, [None, {"participant_id": "p1"}]])
+def test_leaving_tolerates_invalid_legacy_entries(client, event, connected_room, interpretation, grant, previous):
+    interpretation.backend_config = {"active_interpreters": previous, "other": "preserve"}
+    interpretation.save(update_fields=["backend_config"])
+    response = _post_webhook(client, event, connected_room, "booth.interpreter.left", participant_id="p1")
+    assert response.status_code == 200
+    interpretation.refresh_from_db()
+    assert interpretation.backend_config == {"active_interpreters": [], "other": "preserve"}
+
+
+def test_leaving_one_booth_keeps_the_other_interpreters(client, event, connected_room, interpretation, grant):
+    def send(action, code, participant, **kwargs):
+        response = _post_webhook(
+            client,
+            event,
+            connected_room,
+            f"booth.interpreter.{action}",
+            booth_id=f"{event.slug}-{connected_room.pk}-{code}",
+            participant_id=participant,
+            language_code=code,
+            **kwargs,
+        )
+        assert response.status_code == 200
+
+    send("joined", "de", "first", display_name="A")
+    send("joined", "de", "second", display_name="B")
+    send("joined", "de", "second", display_name="Updated name")
+    send("joined", "fr", "first", display_name="C")
+    send("left", "de", "first")
+    send("left", "de", "first")
+    interpretation.refresh_from_db()
+    entries = interpretation.backend_config["active_interpreters"]
+    assert sorted(entry["display_name"] for entry in entries) == ["C", "Updated name"]
+    assert "booth.interpreter.left" in WEBHOOK_EVENT_TYPES
+
+
+def test_late_presence_deliveries_do_not_restore_a_departed_interpreter_or_undo_a_rejoin(
+    client, event, connected_room, interpretation, grant
+):
+    now = timezone.now()
+
+    def send(action, seconds_ago):
+        response = _post_webhook(
+            client,
+            event,
+            connected_room,
+            f"booth.interpreter.{action}",
+            participant_id="p1",
+            display_name="Interpreter",
+            occurred_at=(now - timedelta(seconds=seconds_ago)).isoformat(),
+        )
+        assert response.status_code == 200
+
+    send("left", 30)
+    send("joined", 40)
+    interpretation.refresh_from_db()
+    assert not interpretation.backend_config.get("active_interpreters")
+    send("joined", 10)
+    send("left", 30)
+    interpretation.refresh_from_db()
+    assert len(interpretation.backend_config["active_interpreters"]) == 1
 
 
 def test_webhook_is_accepted_but_ignored_after_the_organizer_disconnects(
@@ -383,3 +451,19 @@ def test_hitting_the_grant_cap_is_logged(client, event, grant, caplog):
         _post_raw(client, body, _sign(body))
 
     assert any("only the first 1 are checked" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize("interpreter,age", [("manual", 0), ("voxbento", 3900)])
+def test_ignore_unrelated_or_expired_presence(client, event, connected_room, interpretation, grant, interpreter, age):
+    interpretation.interpreter = interpreter
+    interpretation.save(update_fields=["interpreter"])
+    _post_webhook(
+        client,
+        event,
+        connected_room,
+        "booth.interpreter.joined",
+        participant_id="old",
+        occurred_at=(timezone.now() - timedelta(seconds=age)).isoformat(),
+    )
+    interpretation.refresh_from_db()
+    assert not interpretation.backend_config.get("active_interpreters")
