@@ -641,3 +641,25 @@ def test_an_answer_for_an_old_connection_keeps_the_new_one(synced_room, voxbento
         room_sync.get_voxbento_room(synced_room.event, synced_room.pk, access_token="token")
     grant.refresh_from_db()
     assert (grant.access_token, grant.is_disconnected, grant.needs_reauth) == ("new", False, False)
+
+
+def test_saving_the_room_panel_keeps_the_event_language(organizer_client, dashboard_url, synced_room, voxbento):
+    in_voxbento(voxbento, synced_room)["source_language"] = "de"
+    sync(synced_room)
+    synced_room.event.settings.set("interpretation_voxbento_base_url", "https://vb")
+    prefix = f"room-{synced_room.pk}"
+
+    # The panel disables the event language while transcription is off, so the browser leaves it out.
+    response = organizer_client.post(
+        dashboard_url,
+        {
+            "interpretation_room_id": synced_room.pk,
+            "interpretation_room_action": "sync",
+            f"{prefix}-interpreter": "voxbento",
+            f"{prefix}-room_enabled": "on",
+        },
+    )
+
+    assert response.status_code == 302
+    assert interpretation_of(synced_room).source_language == "de"
+    assert in_voxbento(voxbento, synced_room)["source_language"] == "de"

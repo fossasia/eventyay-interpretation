@@ -470,21 +470,20 @@ class InterpretationRoomSettings(
                                 )
 
                 # Validation passed, safe to update room interpretation
-                interpretation = update_room_interpretation(
-                    room,
-                    event,
-                    {
-                        "interpreter": form.cleaned_data["interpreter"],
-                        "room_enabled": form.cleaned_data.get("room_enabled"),
-                        "enable_transcription": form.cleaned_data.get("enable_transcription"),
-                        "transcription_provider": form.cleaned_data.get("transcription_provider"),
-                        "transcription_model": form.cleaned_data.get("transcription_model"),
-                        "source_language": form.cleaned_data.get("source_language"),
-                        "enable_translation": form.cleaned_data.get("enable_translation"),
-                        "translation_provider": form.cleaned_data.get("translation_provider"),
-                        "translation_model": form.cleaned_data.get("translation_model"),
-                    },
-                )
+                data = {
+                    "interpreter": form.cleaned_data["interpreter"],
+                    "room_enabled": form.cleaned_data.get("room_enabled"),
+                    "enable_transcription": form.cleaned_data.get("enable_transcription"),
+                    "transcription_provider": form.cleaned_data.get("transcription_provider"),
+                    "transcription_model": form.cleaned_data.get("transcription_model"),
+                    "enable_translation": form.cleaned_data.get("enable_translation"),
+                    "translation_provider": form.cleaned_data.get("translation_provider"),
+                    "translation_model": form.cleaned_data.get("translation_model"),
+                }
+                # The panel disables the event language while transcription is off, so it isn't posted then.
+                if form.add_prefix("source_language") in request.POST:
+                    data["source_language"] = form.cleaned_data.get("source_language")
+                interpretation = update_room_interpretation(room, event, data)
 
                 if grant and updated_keys:
                     grant.save(update_fields=api_keys)
