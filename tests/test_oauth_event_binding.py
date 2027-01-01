@@ -225,7 +225,7 @@ def test_legacy_grant_keeps_event_slug_on_reconnect(organizer_client, event, dja
         response = callback(organizer_client, state, code="code")
 
     assert response.context["success"] is True
-    assert exchange.call_args.kwargs["data"]["event"] == event.slug
+    assert exchange.call_args_list[0].kwargs["data"]["event"] == event.slug
     grant.refresh_from_db()
     assert grant.voxbento_event_slug == event.slug
 
