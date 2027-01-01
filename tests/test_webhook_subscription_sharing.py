@@ -2,19 +2,25 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from datetime import timedelta
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 import requests
 from django.urls import reverse
 from django.utils import timezone
+from django_scopes import scope
 from eventyay.base.models import Event
 from eventyay.base.settings import GlobalSettingsObject
 
-from interpretation.backends.voxbento_api import subscribe_to_voxbento_webhooks
+from interpretation.backends.voxbento_api import (
+    WEBHOOK_EVENT_TYPES,
+    get_webhook_target_url,
+    subscribe_to_voxbento_webhooks,
+)
 from interpretation.backends.voxbento_credentials import clear_voxbento_credentials
 from interpretation.models import VoxbentoOAuthGrant
+from interpretation.tasks import check_voxbento_connection, sync_all_rooms_to_voxbento, sync_voxbento_connection
 
 BASE_URL = "https://voxbento.test"
 
@@ -178,3 +184,212 @@ def test_replacing_an_old_subscription_keeps_it_for_other_events(voxbento, grant
     grant.refresh_from_db()
     assert grant.webhook_subscription_id == "2"
     assert "delete" not in voxbento.calls
+
+
+def _subscriptions(grant, **overrides):
+    subscription = {
+        "id": int(grant.webhook_subscription_id),
+        "is_active": True,
+        "target_url": get_webhook_target_url(),
+        "event_types": WEBHOOK_EVENT_TYPES,
+        "secret_key": None,  # The list endpoint never reveals the signing key.
+        **overrides,
+    }
+    return [
+        Mock(status_code=200, **{"json.return_value": [subscription]}),
+        Mock(status_code=200, **{"json.return_value": WEBHOOK_EVENT_TYPES}),
+    ]
+
+
+@pytest.mark.django_db
+def test_repair_checks_the_callback_address_without_deleting_an_unrelated_target(voxbento, grant):
+    voxbento.subscription_id = 2
+    with (
+        patch("requests.get", side_effect=_subscriptions(grant, target_url="https://another.example.org/hooks/")),
+        patch("interpretation.tasks.sync_all_rooms_to_voxbento.delay") as rooms,
+    ):
+        check_voxbento_connection.run(grant.event_id)
+    grant.refresh_from_db()
+    assert grant.webhook_subscription_id == "2"
+    assert grant.webhook_secret_key == "whsec_2"
+    assert voxbento.calls == ["subscribe", "subscribe"]
+    rooms.assert_called_once_with(grant.event_id)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("periodic", [True, False])
+def test_repair_recovers_a_missing_signing_key_even_when_subscription_is_active(voxbento, grant, periodic):
+    grant.webhook_secret_key = ""
+    grant.save(update_fields=["webhook_secret_key"])
+    with (
+        patch("requests.get", side_effect=_subscriptions(grant)),
+        patch("interpretation.tasks.sync_all_rooms_to_voxbento.delay"),
+    ):
+        if periodic:
+            check_voxbento_connection.run(grant.event_id)
+        else:
+            subscribe_to_voxbento_webhooks(grant.event)
+    grant.refresh_from_db()
+    assert grant.webhook_secret_key == "whsec_1"
+
+
+@pytest.mark.django_db
+def test_a_healthy_webhook_is_not_rewritten(voxbento, grant):
+    with (
+        patch("requests.get", side_effect=_subscriptions(grant)),
+        patch("interpretation.tasks.sync_all_rooms_to_voxbento.delay") as rooms,
+    ):
+        check_voxbento_connection.run(grant.event_id)
+    assert voxbento.calls == ["subscribe"]
+    rooms.assert_called_once_with(grant.event_id)
+
+
+@pytest.mark.django_db
+def test_malformed_event_list_does_not_interrupt_reconciliation(voxbento, grant):
+    replies = _subscriptions(grant)
+    replies[1].json.return_value = None
+    with (
+        patch("requests.get", side_effect=replies),
+        patch("interpretation.tasks.sync_all_rooms_to_voxbento.delay") as rooms,
+    ):
+        check_voxbento_connection.run(grant.event_id)
+    rooms.assert_called_once_with(grant.event_id)
+    grant.refresh_from_db()
+    assert grant.webhook_subscription_failed
+    assert voxbento.calls == ["subscribe"]
+
+
+@pytest.mark.django_db
+def test_webhook_outage_is_visible_and_room_reconciliation_still_runs(voxbento, grant):
+    with (
+        patch("requests.get", side_effect=requests.Timeout("outage")),
+        patch("interpretation.tasks.sync_all_rooms_to_voxbento.delay") as rooms,
+    ):
+        check_voxbento_connection.run(grant.event_id)
+        grant.refresh_from_db()
+        assert grant.webhook_subscription_failed
+        assert grant.webhook_secret_key == "whsec_1"
+        rooms.assert_called_once_with(grant.event_id)
+    with (
+        patch("requests.get", side_effect=_subscriptions(grant)),
+        patch("interpretation.tasks.sync_all_rooms_to_voxbento.delay"),
+    ):
+        check_voxbento_connection.run(grant.event_id)
+    grant.refresh_from_db()
+    assert not grant.webhook_subscription_failed
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("body", [b'{"id":2}', b'{"id":2,"secret_key":"other","event_types":["room.created"]}'])
+def test_incomplete_registration_keeps_the_existing_receiver_and_retries_later(voxbento, grant, body):
+    with (
+        patch("requests.get", side_effect=_subscriptions(grant, is_active=False)),
+        patch("requests.post", return_value=voxbento._response(200, body)),
+        patch("interpretation.tasks.sync_all_rooms_to_voxbento.delay") as rooms,
+    ):
+        check_voxbento_connection.run(grant.event_id)
+    grant.refresh_from_db()
+    assert grant.webhook_subscription_failed
+    assert grant.webhook_subscription_id == "1" and grant.webhook_secret_key == "whsec_1"
+    rooms.assert_called_once_with(grant.event_id)
+
+
+@pytest.mark.django_db
+def test_a_late_setup_cannot_reactivate_a_disconnected_grant(voxbento, grant):
+    VoxbentoOAuthGrant.objects.filter(pk=grant.pk).update(is_disconnected=True)
+    subscribe_to_voxbento_webhooks(grant.event, force=True)
+    assert voxbento.calls == ["subscribe"]
+
+
+@pytest.mark.django_db
+def test_retry_for_a_failed_subscription_does_not_remove_another_target(voxbento, grant):
+    voxbento.subscription_id = 2
+    grant.webhook_subscription_failed = True
+    grant.save(update_fields=["webhook_subscription_failed"])
+    subscribe_to_voxbento_webhooks(grant.event)
+    grant.refresh_from_db()
+    assert grant.webhook_subscription_id == "2"
+    assert voxbento.calls == ["subscribe", "subscribe"]
+
+
+@pytest.mark.django_db
+def test_failed_refresh_during_webhook_repair_keeps_the_reconnect_warning(voxbento, grant):
+    grant.expires_at = timezone.now()
+    grant.webhook_secret_key = ""
+    grant.save(update_fields=["expires_at", "webhook_secret_key"])
+    with (
+        patch("requests.post", return_value=voxbento._response(400)),
+        patch("interpretation.tasks.sync_all_rooms_to_voxbento.delay") as rooms,
+    ):
+        check_voxbento_connection.run(grant.event_id)
+    grant.refresh_from_db()
+    assert grant.needs_reauth and not grant.webhook_subscription_failed
+    rooms.assert_not_called()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("status_code", [302, 422])
+def test_setup_rejection_is_reported_even_when_the_subscription_id_survived(voxbento, grant, status_code):
+    grant.webhook_secret_key = ""
+    grant.save(update_fields=["webhook_secret_key"])
+    with (
+        patch("interpretation.tasks.create_voxbento_event"),
+        patch("requests.post", return_value=voxbento._response(status_code)),
+        patch("interpretation.tasks.sync_all_rooms_to_voxbento.delay"),
+    ):
+        sync_voxbento_connection.run(grant.event_id)
+    grant.refresh_from_db()
+    assert grant.webhook_subscription_failed
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("flag", ["is_disconnected", "needs_reauth"])
+def test_queued_jobs_leave_a_stopped_connection_alone(grant, room, flag):
+    with scope(event=grant.event):
+        VoxbentoOAuthGrant.objects.filter(pk=grant.pk).update(**{flag: True})
+    with (
+        patch("interpretation.tasks.create_voxbento_event") as provision,
+        patch("interpretation.tasks.sync_single_room_to_voxbento.delay") as sync,
+        patch("interpretation.tasks.sync_all_rooms_to_voxbento.delay") as queue,
+    ):
+        sync_voxbento_connection.run(grant.event_id)
+        sync_all_rooms_to_voxbento.run(grant.event_id)
+    provision.assert_not_called()
+    sync.assert_not_called()
+    queue.assert_not_called()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("already_expired", [True, False])
+def test_dashboard_retry_does_not_report_a_token_failure_as_a_webhook_failure(
+    organizer_client, dashboard_url, voxbento, grant, already_expired
+):
+    settings = GlobalSettingsObject().settings
+    settings.set("voxbento_client_id", "test-client")
+    settings.set("voxbento_base_url", BASE_URL)
+    grant.needs_reauth = already_expired
+    grant.expires_at = timezone.now()
+    grant.webhook_secret_key = ""
+    grant.save(update_fields=["needs_reauth", "expires_at", "webhook_secret_key"])
+    with (
+        patch.object(check_voxbento_connection, "delay", check_voxbento_connection.run),
+        patch("requests.post", return_value=voxbento._response(400)) as post,
+    ):
+        response = organizer_client.post(dashboard_url, {"action": "sync_all_rooms"})
+    assert response.status_code == 302
+    grant.refresh_from_db()
+    assert grant.needs_reauth and not grant.webhook_subscription_failed
+    if already_expired:
+        post.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_redirect_cannot_replace_the_working_webhook(voxbento, grant):
+    with (
+        patch("requests.get", side_effect=_subscriptions(grant, event_types=[])),
+        patch("requests.post", return_value=voxbento._response(302, b'{"id":4,"secret_key":"other"}')),
+        patch("interpretation.tasks.sync_all_rooms_to_voxbento.delay"),
+    ):
+        check_voxbento_connection.run(grant.event_id)
+    grant.refresh_from_db()
+    assert grant.webhook_subscription_failed and grant.webhook_subscription_id == "1"

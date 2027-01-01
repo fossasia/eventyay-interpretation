@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import logging
 
 from csp.decorators import csp_update
@@ -7,6 +9,9 @@ from django.urls import reverse
 from django.utils.decorators import method_decorator
 from django.utils.translation import gettext_lazy as _
 from django.views import View
+from django_scopes import scope
+from kombu.exceptions import OperationalError
+from redis.exceptions import RedisError
 
 from .backends import get_backend, list_available_interpreters
 from .backends.voxbento_oauth import VoxbentoTemporarilyUnavailable
@@ -35,6 +40,7 @@ from .room_control import (
     update_room_interpretation,
 )
 from .settings import is_interpretation_enabled, use_plugin_language_streams
+from .tasks import check_voxbento_connection, sync_voxbento_connection
 
 PLUGIN_MODULE = "interpretation"
 
@@ -219,43 +225,31 @@ class InterpretationOverview(
             return room_view.post(request, *args, **kwargs)
 
         if request.POST.get("action") == "sync_all_rooms":
-            from .backends.registry import get_backend
-            from .backends.voxbento_api import create_voxbento_event, subscribe_to_voxbento_webhooks
-            from .backends.voxbento_oauth import VoxbentoTemporarilyUnavailable
-            from .models import RoomInterpretation
-
             grant = getattr(request.event, "voxbento_oauth_grant", None)
-            if grant and not grant.is_disconnected:
-                if not grant.event_provisioned or grant.event_provisioning_failed:
-                    try:
-                        create_voxbento_event(request.event)
-                        grant.refresh_from_db()
-                        if not grant.event_provisioned or grant.event_provisioning_failed:
-                            raise RuntimeError(_("VoxBento event provisioning did not complete"))
-                    except Exception as e:
-                        logger.warning("Retry sync create_voxbento_event failed: %s", e)
-                        grant.event_provisioning_failed = True
-                        grant.save(update_fields=["event_provisioning_failed"])
-                        messages.warning(request, _("VoxBento event provisioning failed: {e}").format(e=str(e)))
-
-                if not grant.webhook_subscription_id or grant.webhook_subscription_failed:
-                    try:
-                        subscribe_to_voxbento_webhooks(request.event)
-                        grant.refresh_from_db()
-                        if (
-                            not grant.webhook_subscription_id and not grant.webhook_scope_denied
-                        ) or grant.webhook_subscription_failed:
-                            raise RuntimeError(_("VoxBento webhook setup did not complete"))
-                    except Exception as e:
-                        logger.warning("Retry sync subscribe_to_voxbento_webhooks failed: %s", e)
-                        grant.webhook_subscription_failed = True
-                        grant.save(update_fields=["webhook_subscription_failed"])
-                        messages.warning(request, _("VoxBento webhook setup failed: {e}").format(e=str(e)))
+            if grant:
+                if grant.is_disconnected or grant.needs_reauth:
+                    messages.warning(request, _("Reconnect to VoxBento before syncing."))
+                    return redirect(_dashboard_url(request.event, request))
+                try:
+                    if grant.event_provisioned and not grant.event_provisioning_failed:
+                        check_voxbento_connection.delay(request.event.pk)
+                    else:
+                        sync_voxbento_connection.delay(request.event.pk)
+                except (OperationalError, RedisError, OSError):
+                    messages.error(request, _("We could not queue the VoxBento sync. Try again in a few minutes."))
+                else:
+                    messages.info(request, _("VoxBento sync queued. Refresh this page in a moment."))
+                return redirect(_dashboard_url(request.event, request))
 
             backend = get_backend(RoomInterpretation.INTERPRETER_VOXBENTO)
-            interpretations = RoomInterpretation.objects.filter(
-                room__event=request.event, interpreter=RoomInterpretation.INTERPRETER_VOXBENTO, room_enabled=True
-            )
+            with scope(event=request.event):
+                interpretations = list(
+                    RoomInterpretation.objects.select_related("room").filter(
+                        room__event=request.event,
+                        interpreter=RoomInterpretation.INTERPRETER_VOXBENTO,
+                        room_enabled=True,
+                    )
+                )
             synced = 0
             for interp in interpretations:
                 try:

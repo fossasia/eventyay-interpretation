@@ -11,14 +11,11 @@ from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist
 from django.db import transaction
 from django.utils.translation import gettext as _
+from django_scopes import scope
 from eventyay.base.models import Event
 
 # These requests come from the server, not from the browser.
-from .voxbento_credentials import (
-    VoxbentoError,
-    get_voxbento_server_url as get_voxbento_base_url,
-    webhook_used_by_other_event,
-)
+from .voxbento_credentials import VoxbentoError, get_voxbento_server_url as get_voxbento_base_url
 from .voxbento_oauth import VoxbentoReauthorizationRequired, get_valid_access_token
 
 logger = logging.getLogger(__name__)
@@ -72,12 +69,29 @@ def get_webhook_target_url() -> str:
     return urljoin(site_url, "/interpretation/voxbento/webhook/")
 
 
+def _webhook_response(response: requests.Response):
+    response.raise_for_status()
+    if not 200 <= response.status_code < 300:
+        raise requests.HTTPError("Unexpected VoxBento webhook response", response=response)
+    return response.json()
+
+
 def _known_event_types(webhooks_url: str, headers: dict) -> list[str]:
     """The webhooks we use that this VoxBento version can send. It refuses a subscription to any other."""
-    resp = requests.get(f"{webhooks_url}/events", headers=headers, timeout=5.0)
-    resp.raise_for_status()
-    known = set(resp.json())
+    resp = requests.get(f"{webhooks_url}/events", headers=headers, timeout=5.0, allow_redirects=False)
+    known = _webhook_response(resp)
+    if not isinstance(known, list) or not all(isinstance(name, str) for name in known):
+        raise requests.RequestException("Invalid VoxBento webhook event list")
     return [event_type for event_type in WEBHOOK_EVENT_TYPES if event_type in known]
+
+
+def _covers_event_types(subscribed, required: list[str]) -> bool:
+    return (
+        isinstance(subscribed, list)
+        and all(isinstance(item, str) for item in subscribed)
+        and bool(required)
+        and set(required).issubset(subscribed)
+    )
 
 
 def subscribe_to_voxbento_webhooks(event: Event, force: bool = False) -> None:
@@ -85,23 +99,21 @@ def subscribe_to_voxbento_webhooks(event: Event, force: bool = False) -> None:
     Subscribes Eventyay to VoxBento webhooks.
     Includes idempotency guards, DB concurrency locking, and failure reporting.
     """
-    from django.db import transaction
-
-    with transaction.atomic():
-        grant = getattr(event, "voxbento_oauth_grant", None)
-        if not grant:
-            return
-
-        # Lock the row for update to prevent concurrent subscriptions
-        grant = grant.__class__.objects.select_for_update().get(pk=grant.pk)
-
-        # Skip if webhook subscription is already healthy and active
-        if grant.webhook_subscription_id and not grant.webhook_subscription_failed and not force:
-            logger.info(
-                "Webhook subscription %s already active for event %s. Skipping.",
-                grant.webhook_subscription_id,
-                event.id,
-            )
+    grant = getattr(event, "voxbento_oauth_grant", None)
+    if not grant or not grant.access_token or grant.is_disconnected or grant.needs_reauth:
+        return
+    # Refresh first. A rejected refresh must keep its reconnect warning, and a
+    # successful rotation must survive a failed subscription request.
+    access_token = get_valid_access_token(grant.pk)
+    if not access_token:
+        return
+    with scope(event=event), transaction.atomic():
+        grant = (
+            grant.__class__.objects.select_for_update()
+            .filter(pk=grant.pk, event=event, is_disconnected=False, needs_reauth=False)
+            .first()
+        )
+        if not grant or grant.access_token != access_token or (grant.webhook_registered and not force):
             return
 
         base_url = get_voxbento_base_url(event)
@@ -111,29 +123,23 @@ def subscribe_to_voxbento_webhooks(event: Event, force: bool = False) -> None:
 
         api_url = f"{base_url.rstrip('/')}/api/v1/webhooks"
 
-        access_token = get_valid_access_token(grant.id)
-        if not access_token:
-            return
-
         headers = {
             "Authorization": f"Bearer {access_token}",
             "Content-Type": "application/json",
         }
 
-        old_subscription_id = grant.webhook_subscription_id
-
-        # Create the new subscription first without removing the working target
+        # Re-register this target only. A stale ID can belong to another receiver.
         target_url = get_webhook_target_url()
         payload = {
             "target_url": target_url,
             "event_types": WEBHOOK_EVENT_TYPES,
         }
 
-        resp = requests.post(api_url, headers=headers, json=payload, timeout=5.0)
+        resp = requests.post(api_url, headers=headers, json=payload, timeout=5.0, allow_redirects=False)
         if resp.status_code == 400:
             # An older VoxBento. The regular check finds the changes it can't tell us about.
             payload["event_types"] = _known_event_types(api_url, headers)
-            resp = requests.post(api_url, headers=headers, json=payload, timeout=5.0)
+            resp = requests.post(api_url, headers=headers, json=payload, timeout=5.0, allow_redirects=False)
 
         if resp.status_code == 403:
             # Scope denied by VoxBento
@@ -149,9 +155,22 @@ def subscribe_to_voxbento_webhooks(event: Event, force: bool = False) -> None:
             grant.save(update_fields=["webhook_subscription_failed"])
             return
 
-        resp.raise_for_status()
+        data = _webhook_response(resp)
 
-        data = resp.json()
+        # An incomplete response cannot replace a working receiver, including a shared one.
+        if (
+            not isinstance(data, dict)
+            or not str(data.get("id") or "").isdecimal()
+            or not isinstance(data.get("secret_key"), str)
+            or not data["secret_key"].strip()
+            or data.get("target_url", target_url) != target_url
+            or data.get("is_active", True) is not True
+            or not _covers_event_types(data.get("event_types", payload["event_types"]), payload["event_types"])
+        ):
+            logger.warning("Incomplete VoxBento webhook registration for event %s", event.pk)
+            grant.webhook_subscription_failed = True
+            grant.save(update_fields=["webhook_subscription_failed"])
+            return
 
         # Save new subscription details
         grant.webhook_subscription_id = data["id"]
@@ -167,35 +186,34 @@ def subscribe_to_voxbento_webhooks(event: Event, force: bool = False) -> None:
             ]
         )
 
-        # Delete superseded old subscription if replaced with a different ID
-        if (
-            old_subscription_id
-            and str(old_subscription_id) != str(data["id"])
-            and not webhook_used_by_other_event(grant, old_subscription_id)
-        ):
-            try:
-                delete_url = f"{api_url}/{old_subscription_id}"
-                del_headers = {"Authorization": f"Bearer {access_token}"}
-                requests.delete(delete_url, headers=del_headers, timeout=5.0)
-            except Exception as e:
-                logger.warning("Failed to delete superseded VoxBento webhook %s: %s", old_subscription_id, e)
-
 
 def is_webhook_subscription_healthy(event: Event) -> bool:
     """Whether VoxBento still sends this event's webhooks. It stops after too many failed deliveries."""
     grant = event.voxbento_oauth_grant
+    if not grant.webhook_registered:
+        return False
     access_token = get_valid_access_token(grant.id)
     base_url = get_voxbento_base_url(event)
     if not access_token or not base_url:
         return True  # nothing to repair with
     url, headers = f"{base_url.rstrip('/')}/api/v1/webhooks", {"Authorization": f"Bearer {access_token}"}
-    resp = requests.get(url, headers=headers, timeout=5.0)
-    resp.raise_for_status()
-    subscription = next((sub for sub in resp.json() if str(sub.get("id")) == str(grant.webhook_subscription_id)), None)
+    resp = requests.get(url, headers=headers, timeout=5.0, allow_redirects=False)
+    subscriptions = _webhook_response(resp)
+    if not isinstance(subscriptions, list):
+        raise requests.RequestException("Invalid VoxBento webhook list")
+    subscription = next(
+        (
+            sub
+            for sub in subscriptions
+            if isinstance(sub, dict) and str(sub.get("id")) == str(grant.webhook_subscription_id)
+        ),
+        None,
+    )
     return bool(
         subscription
-        and subscription.get("is_active")
-        and set(_known_event_types(url, headers)) <= set(subscription.get("event_types") or [])
+        and subscription.get("target_url") == get_webhook_target_url()
+        and subscription.get("is_active") is True
+        and _covers_event_types(subscription.get("event_types"), _known_event_types(url, headers))
     )
 
 

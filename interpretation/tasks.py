@@ -6,6 +6,8 @@ import redis
 import requests
 from celery import shared_task
 from celery.exceptions import MaxRetriesExceededError
+from django.db import DatabaseError, transaction
+from django_scopes import scope
 from eventyay.base.models import Event, Room
 
 from .backends.voxbento_api import (
@@ -14,6 +16,9 @@ from .backends.voxbento_api import (
     is_webhook_subscription_healthy,
     subscribe_to_voxbento_webhooks,
 )
+from .backends.voxbento_credentials import VoxbentoError
+from .backends.voxbento_oauth import VoxbentoReauthorizationRequired
+from .models import VoxbentoOAuthGrant
 from .room_sync import ActiveSessionConflict, is_connection_ended, link_new_room, mark_disconnected, sync_room
 
 logger = logging.getLogger(__name__)
@@ -21,21 +26,32 @@ logger = logging.getLogger(__name__)
 
 def _mark_connection_failure_flags(event_id: int) -> None:
     try:
-        from .models import VoxbentoOAuthGrant
-
-        grant = VoxbentoOAuthGrant.objects.filter(event_id=event_id).first()
-        if grant:
+        event = Event._base_manager.filter(pk=event_id).first()
+        if not event:
+            return
+        with scope(event=event), transaction.atomic():
+            grant = (
+                VoxbentoOAuthGrant.objects.select_for_update()
+                .filter(event=event, is_disconnected=False, needs_reauth=False)
+                .first()
+            )
+            if not grant:
+                return
             update_fields = []
-            if not grant.event_provisioned:
+            if not grant.event_provisioned and not grant.event_provisioning_failed:
                 grant.event_provisioning_failed = True
                 update_fields.append("event_provisioning_failed")
-            if not grant.webhook_subscription_id:
+            if (
+                not grant.webhook_registered
+                and not grant.webhook_scope_denied
+                and not grant.webhook_subscription_failed
+            ):
                 grant.webhook_subscription_failed = True
                 update_fields.append("webhook_subscription_failed")
             if update_fields:
                 grant.save(update_fields=update_fields)
-    except Exception as err:
-        logger.error(f"Failed to update grant failure flags for event {event_id}: {err}")
+    except DatabaseError:
+        logger.exception("Failed to update grant failure flags for event %s", event_id)
 
 
 def _retry_connection(task, exc: Exception, event_id: int, rooms_queued: bool) -> None:
@@ -61,12 +77,14 @@ def sync_voxbento_connection(self, event_id: int, rooms_queued: bool = False) ->
     try:
         event = Event._base_manager.get(pk=event_id)
         grant = getattr(event, "voxbento_oauth_grant", None)
-        if not grant:
+        if not grant or grant.is_disconnected or grant.needs_reauth:
             return
 
         # Provision Event
         try:
             create_voxbento_event(event)
+        except VoxbentoReauthorizationRequired:
+            return
         except requests.RequestException as e:
             if (
                 isinstance(e, requests.HTTPError)
@@ -79,6 +97,8 @@ def sync_voxbento_connection(self, event_id: int, rooms_queued: bool = False) ->
 
         # Reload grant to ensure we have latest flags
         grant.refresh_from_db()
+        if grant.is_disconnected or grant.needs_reauth:
+            return
         if not grant.event_provisioned or grant.event_provisioning_failed:
             logger.error(f"Event provisioning failed for event {event_id}. Halting task chain.")
             _mark_connection_failure_flags(event_id)
@@ -92,6 +112,8 @@ def sync_voxbento_connection(self, event_id: int, rooms_queued: bool = False) ->
         # Subscribe Webhooks
         try:
             subscribe_to_voxbento_webhooks(event)
+        except VoxbentoReauthorizationRequired:
+            return
         except requests.RequestException as e:
             if (
                 isinstance(e, requests.HTTPError)
@@ -99,18 +121,17 @@ def sync_voxbento_connection(self, event_id: int, rooms_queued: bool = False) ->
                 and e.response.status_code < 500
                 and e.response.status_code not in (408, 429)
             ):
-                logger.error(f"VoxBento webhook failed {e.response.status_code}: {e.response.text}")
-                from .models import VoxbentoOAuthGrant
-
-                VoxbentoOAuthGrant.objects.filter(id=grant.id, webhook_subscription_id__isnull=True).update(
-                    webhook_subscription_failed=True
+                logger.warning(
+                    "VoxBento webhook registration returned %s for event %s", e.response.status_code, event_id
                 )
             else:
                 _retry_connection(self, e, event_id, rooms_queued)
 
         # Reload grant to ensure we have latest webhook flags
         grant.refresh_from_db()
-        if (not grant.webhook_subscription_id and not grant.webhook_scope_denied) or grant.webhook_subscription_failed:
+        if grant.is_disconnected or grant.needs_reauth:
+            return
+        if not grant.webhook_registered and not grant.webhook_scope_denied:
             logger.error(f"Webhook subscription failed for event {event_id}. VoxBento status updates won't arrive.")
             _mark_connection_failure_flags(event_id)
 
@@ -130,10 +151,11 @@ def sync_all_rooms_to_voxbento(self, event_id: int) -> None:
     try:
         event = Event._base_manager.get(pk=event_id)
         grant = getattr(event, "voxbento_oauth_grant", None)
-        if not grant or grant.event_provisioning_failed:
+        if not grant or grant.event_provisioning_failed or grant.is_disconnected or grant.needs_reauth:
             return
 
-        rooms = list(event.rooms.filter(deleted=False))
+        with scope(event=event):
+            rooms = list(event.rooms.filter(deleted=False))
         for room in rooms:
             sync_single_room_to_voxbento.delay(room.id, event.id, "upsert")
 
@@ -250,6 +272,16 @@ def check_voxbento_connection(event_id: int) -> None:
     try:
         if not grant.webhook_scope_denied and not is_webhook_subscription_healthy(event):
             subscribe_to_voxbento_webhooks(event, force=True)
-    except requests.RequestException as e:
-        logger.warning(f"Could not check the VoxBento webhooks of event {event_id}: {e}")
+    except VoxbentoReauthorizationRequired:
+        return
+    except (requests.RequestException, VoxbentoError) as exc:
+        logger.warning("Could not check VoxBento webhooks for event %s: %s", event_id, type(exc).__name__)
+        with scope(event=event):
+            VoxbentoOAuthGrant.objects.filter(
+                pk=grant.pk,
+                event=event,
+                is_disconnected=False,
+                needs_reauth=False,
+                webhook_subscription_id=grant.webhook_subscription_id,
+            ).update(webhook_subscription_failed=True)
     sync_all_rooms_to_voxbento.delay(event_id)
