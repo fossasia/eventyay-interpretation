@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from django.db import models
 from django.utils.translation import gettext_lazy as _
 from eventyay.base.models import LoggedModel
@@ -172,6 +174,10 @@ class VoxbentoOAuthGrant(LoggedModel):
     event_provisioned = models.BooleanField(default=False)
     event_provisioning_failed = models.BooleanField(default=False)
     room_sync_failed = models.BooleanField(default=False)
+
+    @property
+    def webhook_registered(self) -> bool:
+        return bool(self.webhook_subscription_id and self.webhook_secret_key and not self.webhook_subscription_failed)
 
     class Meta:
         verbose_name = _("VoxBento OAuth Grant")
