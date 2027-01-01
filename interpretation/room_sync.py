@@ -17,6 +17,7 @@ from contextvars import ContextVar
 import requests
 from django.db import transaction
 from django.db.models import Max
+from django_scopes import scope
 from eventyay.base.models import Event, Room
 from i18nfield.strings import LazyI18nString
 
@@ -219,6 +220,7 @@ def _save(
     plugin_streams: bool,
     being_saved: bool,
     is_live: bool | None,
+    saved: dict,
 ) -> bool:
     """Take over what VoxBento changed and remember the agreed state.
 
@@ -232,7 +234,7 @@ def _save(
         row = RoomInterpretation.objects.select_for_update().get(room=room)
         # Locked, so that the stream URLs below go into the room as it is now.
         current = room if being_saved else Room.objects.select_for_update().get(pk=room.pk)
-        if local_state(event, current, row, plugin_streams) != local:
+        if (row.voxbento_state or {}) != saved or local_state(event, current, row, plugin_streams) != local:
             return False
 
         # Rooms that use another interpreter stay as they are here.
@@ -263,7 +265,13 @@ def _save(
         if voxbento_room_id and uses_voxbento:
             config = {**(row.backend_config or {}), "voxbento_room_id": voxbento_room_id}
             changes.update({"backend_session_id": voxbento_room_id, "backend_config": config})
-        changes["voxbento_state"] = {"synced": agreed}
+        state = {"synced": agreed, "plugin_streams": plugin_streams}
+        if not plugin_streams:
+            # The video room can list fewer languages than the booths it inherited.
+            retained = set(merged["target_languages"]) - set(local["target_languages"])
+            if retained:
+                state["retained_languages"] = sorted(retained)
+        changes["voxbento_state"] = state
         changes = {key: value for key, value in changes.items() if getattr(row, key) != value}
         if changes:
             RoomInterpretation.objects.filter(pk=row.pk).update(**changes)
@@ -414,9 +422,18 @@ def sync_room(event: Event, room: Room, being_saved: bool = False) -> bool:
     except VoxbentoError as e:
         logger.warning("Rooms of event %s are not synced: %s", event.pk, e)
         return True
-    plugin_streams = use_plugin_language_streams(event)
     sent: dict = {}
+    plugin_streams = use_plugin_language_streams(event)
     for _attempt in range(MAX_TRIES):
+        if _attempt:
+            # Another sync may have finished with a different source while we waited for VoxBento.
+            event = Event.objects.get(pk=event.pk)
+            if not being_saved:
+                room.refresh_from_db()
+            current_source = use_plugin_language_streams(event)
+            if current_source != plugin_streams:
+                sent.pop("target_languages", None)
+                plugin_streams = current_source
         interpretation = RoomInterpretation.objects.filter(room_id=room.pk).first()
         saved = (interpretation.voxbento_state or {}) if interpretation else {}
         synced = saved.get("synced")
@@ -445,8 +462,6 @@ def sync_room(event: Event, room: Room, being_saved: bool = False) -> bool:
                 if not set(local["target_languages"]) - set(synced["target_languages"]):
                     if forget_room(event, room, local, saved, plugin_streams, being_saved):
                         return True
-                    if not being_saved:
-                        room.refresh_from_db()
                     continue
                 synced = None
 
@@ -455,8 +470,33 @@ def sync_room(event: Event, room: Room, being_saved: bool = False) -> bool:
         else:
             theirs = _without_own_echo(remote, sent, synced) if synced and sent else remote
             merged = merge(local, theirs, synced)
-            if not plugin_streams:
-                merged["target_languages"] = local["target_languages"]
+            ours = set(local["target_languages"])
+            # Use the actual booths here. The old video list can omit inherited languages.
+            remote_languages = set(remote["target_languages"])
+            previous_source = saved.get("plugin_streams")
+            if synced and previous_source is None:
+                # Older records have no source. Treat the first edit as a switch only
+                # when the other list matches the last agreed languages.
+                other = local_state(event, room, interpretation, not plugin_streams)
+                switched = other["target_languages"] == synced["target_languages"]
+                previous_source = not plugin_streams if switched else plugin_streams
+            if not plugin_streams and (not synced or previous_source is False):
+                keep = saved.get("retained_languages", []) if synced else remote_languages
+                merged["target_languages"] = sorted(ours | remote_languages.intersection(keep))
+            elif synced and previous_source != plugin_streams:
+                # On either switch, distinguish our own unacknowledged additions from inherited booths.
+                pending = set(saved.get("pending_languages", []))
+                merged["target_languages"] = sorted(ours | (remote_languages - pending))
+                additions = ours - remote_languages - pending
+                if additions:
+                    # The PUT can succeed even when saving its result fails. Remember our additions
+                    # so a subsequent removal wins over our own echo on retry.
+                    updated = {**saved, "pending_languages": sorted(additions | pending)}
+                    with scope(event=event):
+                        previous = RoomInterpretation.objects.filter(pk=interpretation.pk, voxbento_state=saved)
+                        if not previous.update(voxbento_state=updated):
+                            continue
+                    saved = updated
         # Only the room itself tells whether it is live, not the answer to a change. Older versions don't say it.
         is_live = response.get("is_live")
         changes = _changes(merged, remote)
@@ -477,10 +517,8 @@ def sync_room(event: Event, room: Room, being_saved: bool = False) -> bool:
             if not response:
                 return True  # not connected
             sent = {key: merged[key] for key in changes}
-        if _save(event, room, local, merged, response, plugin_streams, being_saved, is_live):
+        if _save(event, room, local, merged, response, plugin_streams, being_saved, is_live, saved):
             return True
-        if not being_saved:
-            room.refresh_from_db()
     logger.warning("Room %s kept changing during the VoxBento sync. It is synced again later.", room.pk)
     return False
 

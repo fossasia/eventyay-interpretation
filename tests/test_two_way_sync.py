@@ -354,6 +354,115 @@ def test_languages_from_the_video_room_settings_are_only_sent(event, room, grant
     assert in_voxbento(voxbento, room)["target_languages"] == ["fr"]
 
 
+@pytest.mark.parametrize("before_upgrade", [False, True])
+def test_switching_to_plugin_streams_keeps_the_languages(
+    event, room, grant, voxbento, organizer_client, dashboard_url, before_upgrade
+):
+    event.settings.set(SETTING_USE_PLUGIN_STREAMS, False)
+    room.module_config = [{"type": "livestream.native", "config": {"languageUrls": [{"language": "French"}]}}]
+    room.save()
+    assert in_voxbento(voxbento, room)["target_languages"] == ["fr"]
+
+    if before_upgrade:
+        state = interpretation_of(room).voxbento_state
+        state.pop("plugin_streams", None)
+        RoomInterpretation.objects.filter(room=room).update(voxbento_state=state)
+
+    # What the "Show the VoxBento languages" button on the dashboard posts.
+    organizer_client.post(
+        dashboard_url,
+        {
+            "interpretation-interpretation_is_enabled": "on",
+            "interpretation-interpretation_use_plugin_streams": "on",
+            "interpretation_event_settings_save": "1",
+        },
+    )
+    sync(room)
+
+    assert in_voxbento(voxbento, room)["target_languages"] == ["fr"]
+    interpretation = interpretation_of(room)
+    assert interpretation.target_languages == ["fr"]
+    assert interpretation.language_streams == [{"language": "French", "youtube_id": "https://vb/fr/whep"}]
+
+    # From here on the plugin's list counts, so removing a language there removes it in VoxBento.
+    enable(room)
+    assert in_voxbento(voxbento, room)["target_languages"] == []
+
+
+def test_importing_a_room_while_video_settings_are_active_keeps_existing_booths(event, room, grant, voxbento):
+    event.settings.set(SETTING_USE_PLUGIN_STREAMS, False)
+    voxbento.rooms[str(room.pk)] = {"room_id": 501, "name": "Main Stage", "target_languages": ["fr"]}
+    sync(room)
+    sync(room)
+    assert in_voxbento(voxbento, room)["target_languages"] == ["fr"]
+    assert not interpretation_of(room).target_languages
+
+
+def test_switching_back_keeps_plugin_languages_until_explicitly_removed(event, synced_room, voxbento):
+    event.settings.set(SETTING_USE_PLUGIN_STREAMS, False)
+    sync(synced_room)
+    sync(synced_room)
+    assert in_voxbento(voxbento, synced_room)["target_languages"] == ["fr"]
+    legacy_room(synced_room)
+    synced_room.module_config = []
+    synced_room.save()
+    assert in_voxbento(voxbento, synced_room)["target_languages"] == []
+
+
+def test_retry_while_adding_a_video_language_keeps_inherited_booths(event, synced_room, voxbento):
+    event.settings.set(SETTING_USE_PLUGIN_STREAMS, False)
+    sync(synced_room)
+    modules = [{"type": "livestream.native", "config": {"languageUrls": [{"language": "German"}]}}]
+    Room.objects.filter(pk=synced_room.pk).update(module_config=modules)
+    save = room_sync._save
+
+    def rename_once(*args, **kwargs):
+        Room.objects.filter(pk=synced_room.pk).update(name={"en": "Renamed"})
+        return save(*args, **kwargs)
+
+    with patch.object(room_sync, "_save", rename_once):
+        sync(synced_room)
+    assert in_voxbento(voxbento, synced_room)["target_languages"] == ["de", "fr"]
+    assert in_voxbento(voxbento, synced_room)["name"] == "Renamed"
+
+
+@pytest.mark.parametrize("languages", [["de"], ["de", "fr"]])
+def test_edit_after_acknowledgement_failure_does_not_restore_a_removed_language(
+    event, room, grant, voxbento, languages
+):
+    event.settings.set(SETTING_USE_PLUGIN_STREAMS, False)
+    legacy_room(room)
+    event.settings.set(SETTING_USE_PLUGIN_STREAMS, True)
+    rows = RoomInterpretation.objects.filter(room=room)
+    rows.update(interpreter="voxbento", room_enabled=True, target_languages=languages)
+    with patch("interpretation.room_sync._save", side_effect=RuntimeError("Interrupted after save to VoxBento")):
+        with pytest.raises(RuntimeError, match="Interrupted"):
+            sync(room)
+    assert in_voxbento(voxbento, room)["target_languages"] == ["de", "fr"]
+    rows.update(target_languages=[])
+    sync(room)
+    assert in_voxbento(voxbento, room)["target_languages"] == ["fr"]
+
+
+def test_an_older_sync_cannot_restore_the_previous_language_source(event, room, grant, voxbento):
+    event.settings.set(SETTING_USE_PLUGIN_STREAMS, False)
+    legacy_room(room)
+    real_get = room_sync.get_voxbento_room
+
+    def switch_while_reading(*args, **kwargs):
+        result = real_get(*args, **kwargs)
+        with patch.object(room_sync, "get_voxbento_room", real_get):
+            event.settings.set(SETTING_USE_PLUGIN_STREAMS, True)
+            sync(room)
+        return result
+
+    with patch.object(room_sync, "get_voxbento_room", switch_while_reading):
+        sync(room)
+    assert interpretation_of(room).voxbento_state["plugin_streams"] is True
+    enable(room)
+    assert in_voxbento(voxbento, room)["target_languages"] == []
+
+
 def test_a_revoked_connection_asks_to_connect_again(synced_room, voxbento, grant):
     voxbento.token_valid = False
     synced_room.save()
@@ -565,7 +674,8 @@ def test_a_sync_that_cannot_finish_is_tried_again(synced_room, voxbento):
         assert sync(synced_room) is True
 
 
-def test_an_older_sync_does_not_undo_a_newer_rename(synced_room, voxbento):
+@pytest.mark.parametrize("switch", [False, True])
+def test_an_older_sync_does_not_undo_a_newer_rename(event, synced_room, voxbento, switch):
     Room.objects.filter(pk=synced_room.pk).update(name="Alpha")
     real_put = voxbento.put
 
@@ -573,6 +683,8 @@ def test_an_older_sync_does_not_undo_a_newer_rename(synced_room, voxbento):
         if not put.done:
             put.done = True
             # Another sync renames the room to Beta and finishes before this request arrives.
+            if switch:
+                event.settings.set(SETTING_USE_PLUGIN_STREAMS, False)
             Room.objects.filter(pk=synced_room.pk).update(name="Beta")
             agreed = interpretation_of(synced_room).voxbento_state["synced"]
             RoomInterpretation.objects.filter(room=synced_room).update(
@@ -641,3 +753,39 @@ def test_an_answer_for_an_old_connection_keeps_the_new_one(synced_room, voxbento
         room_sync.get_voxbento_room(synced_room.event, synced_room.pk, access_token="token")
     grant.refresh_from_db()
     assert (grant.access_token, grant.is_disconnected, grant.needs_reauth) == ("new", False, False)
+
+
+def test_removal_before_the_first_post_upgrade_plugin_sync(synced_room, voxbento):
+    state = interpretation_of(synced_room).voxbento_state
+    state.pop("plugin_streams")
+    RoomInterpretation.objects.filter(room=synced_room).update(voxbento_state=state)
+    enable(synced_room)
+    assert in_voxbento(voxbento, synced_room)["target_languages"] == []
+
+
+def test_failed_switch_to_video_does_not_turn_new_additions_into_inherited_booths(event, synced_room, voxbento):
+    event.settings.set(SETTING_USE_PLUGIN_STREAMS, False)
+    modules = [{"type": "livestream.native", "config": {"languageUrls": [{"language": "German"}]}}]
+    Room.objects.filter(pk=synced_room.pk).update(module_config=modules)
+    with patch.object(room_sync, "_save", side_effect=RuntimeError("Interrupted")), pytest.raises(RuntimeError):
+        sync(synced_room)
+    Room.objects.filter(pk=synced_room.pk).update(module_config=[])
+    sync(synced_room)
+    assert in_voxbento(voxbento, synced_room)["target_languages"] == ["fr"]
+
+
+@pytest.mark.parametrize("switch", [False, True])
+def test_video_removal_or_switch_before_the_first_post_upgrade_sync(event, room, grant, voxbento, switch):
+    if switch:
+        event.settings.set(SETTING_USE_PLUGIN_STREAMS, True)
+        enable(room, "French")
+    else:
+        event.settings.set(SETTING_USE_PLUGIN_STREAMS, False)
+        legacy_room(room)
+    state = interpretation_of(room).voxbento_state
+    state.pop("plugin_streams")
+    RoomInterpretation.objects.filter(room=room).update(voxbento_state=state)
+    event.settings.set(SETTING_USE_PLUGIN_STREAMS, False)
+    room.module_config = []
+    room.save()
+    assert in_voxbento(voxbento, room)["target_languages"] == (["fr"] if switch else [])
