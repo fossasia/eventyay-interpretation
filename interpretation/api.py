@@ -1,6 +1,12 @@
+from __future__ import annotations
+
 import logging
 
+import requests
+from django.db import transaction
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
+from django_scopes import scope
 from eventyay.api.auth.permission import EventPermission
 from eventyay.api.mixins import PretalxViewSetMixin
 from eventyay.base.models.room import Room
@@ -11,8 +17,16 @@ from rest_framework.permissions import BasePermission
 from rest_framework.response import Response
 from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
 
+from .backends import voxbento_credentials
 from .backends.registry import get_backend
-from .models import RoomInterpretation
+from .backends.voxbento_oauth import (
+    VoxbentoReauthorizationRequired,
+    VoxbentoTemporarilyUnavailable,
+    get_valid_access_token,
+)
+from .language_map import language_name_for_code
+from .language_streams import attendee_language_streams
+from .models import RoomInterpretation, VoxbentoOAuthGrant
 from .room_control import (
     clear_room_interpretation_setup,
     get_interpretation,
@@ -133,10 +147,11 @@ class RoomInterpretationViewSet(PretalxViewSetMixin, viewsets.ViewSet):
         if not room_id or not self.event:
             self._room_cache = None
             return None
-        self._room_cache = get_object_or_404(
-            Room.objects.filter(event=self.event, deleted=False),
-            pk=room_id,
-        )
+        with scope(event=self.event):
+            self._room_cache = get_object_or_404(
+                Room.objects.filter(event=self.event, deleted=False),
+                pk=room_id,
+            )
         return self._room_cache
 
     def _ensure_room(self):
@@ -172,7 +187,6 @@ class RoomInterpretationViewSet(PretalxViewSetMixin, viewsets.ViewSet):
             return Response({"detail": "Room is not configured for VoxBento."}, status=400)
 
         backend = get_backend(interpretation.interpreter)
-        from .backends.voxbento_oauth import VoxbentoTemporarilyUnavailable
 
         try:
             synced_count = backend.sync_booths(self.event, interpretation)
@@ -220,25 +234,16 @@ class RoomInterpretationViewSet(PretalxViewSetMixin, viewsets.ViewSet):
         return Response(payload)
 
     def _make_voxbento_request(self, method, oauth_path, legacy_path=None, **kwargs):
-        import requests
-
-        from .backends.voxbento_credentials import VoxbentoError, get_voxbento_api_key, get_voxbento_server_url
-        from .backends.voxbento_oauth import (
-            VoxbentoReauthorizationRequired,
-            VoxbentoTemporarilyUnavailable,
-            get_valid_access_token,
-        )
-
         try:
-            base_url = get_voxbento_server_url(self.event)
-        except VoxbentoError as e:
+            base_url = voxbento_credentials.get_voxbento_server_url(self.event)
+        except voxbento_credentials.VoxbentoError as e:
             return None, False, {"detail": str(e), "status": 400}
         grant = getattr(self.event, "voxbento_oauth_grant", None)
 
         def get_token():
             try:
                 return get_valid_access_token(grant.id) if grant else None
-            except VoxbentoReauthorizationRequired:
+            except (VoxbentoReauthorizationRequired, VoxbentoOAuthGrant.DoesNotExist):
                 return None
 
         try:
@@ -248,7 +253,7 @@ class RoomInterpretationViewSet(PretalxViewSetMixin, viewsets.ViewSet):
 
         is_oauth = bool(api_key)
         if not api_key:
-            api_key = get_voxbento_api_key(self.event)
+            api_key = voxbento_credentials.get_voxbento_api_key(self.event)
 
         if not base_url or not api_key:
             return None, False, {"detail": "VoxBento is not configured for this event.", "status": 400}
@@ -257,22 +262,31 @@ class RoomInterpretationViewSet(PretalxViewSetMixin, viewsets.ViewSet):
         url = f"{base_url.rstrip('/')}/{path.lstrip('/')}"
 
         headers = kwargs.pop("headers", {})
-        headers["Authorization"] = f"Bearer {api_key}"
         if method in ("POST", "PUT", "PATCH"):
             headers.setdefault("Content-Type", "application/json")
         else:
             headers.setdefault("Accept", "application/json")
 
+        def send(key):
+            return requests.request(
+                method,
+                url,
+                headers={**headers, "Authorization": f"Bearer {key}"},
+                timeout=5.0,
+                allow_redirects=False,
+                **kwargs,
+            )
+
         try:
-            response = requests.request(method, url, headers=headers, timeout=5.0, **kwargs)
-
+            response = send(api_key)
             if response.status_code == 401 and is_oauth and grant:
-                from datetime import timedelta
-
-                from django.utils import timezone
-
-                grant.expires_at = timezone.now() - timedelta(days=1)
-                grant.save(update_fields=["expires_at"])
+                # A different listener may have refreshed, or the organizer reconnected, during this request.
+                # Tokens are encrypted, so compare them under the row lock before expiring this one.
+                with scope(event=self.event), transaction.atomic():
+                    current = VoxbentoOAuthGrant.objects.select_for_update().filter(pk=grant.pk).first()
+                    if current and not current.is_disconnected and current.access_token == api_key:
+                        current.expires_at = timezone.now()
+                        current.save(update_fields=["expires_at"])
 
                 try:
                     new_api_key = get_token()
@@ -280,26 +294,20 @@ class RoomInterpretationViewSet(PretalxViewSetMixin, viewsets.ViewSet):
                     return None, False, {"detail": "VoxBento is temporarily unavailable.", "status": 503}
                 if not new_api_key:
                     return None, False, {"detail": "VoxBento authorization expired.", "status": 401}
-                headers["Authorization"] = f"Bearer {new_api_key}"
-                response = requests.request(method, url, headers=headers, timeout=5.0, **kwargs)
+                response = send(new_api_key)
 
+            if 300 <= response.status_code < 400:
+                return None, False, {"detail": "VoxBento returned an unexpected redirect.", "status": 502}
             return response, is_oauth, None
-        except requests.RequestException as e:
-            return None, False, {"detail": f"Connection failed: {e}", "status": 400}
+        except requests.RequestException:
+            return None, False, {"detail": "VoxBento is temporarily unavailable.", "status": 503}
 
     @action(detail=False, methods=["post"], url_path="listener-token")
     def listener_token(self, request, room_pk=None, **kwargs):
         room = self._ensure_room()
 
-        v_room_id = str(room.pk)
-        if hasattr(room, "interpretation") and room.interpretation:
-            interp = room.interpretation
-            if interp.backend_config and interp.backend_config.get("voxbento_room_id"):
-                v_room_id = str(interp.backend_config["voxbento_room_id"])
-            elif interp.backend_session_id and interp.backend_session_id.isdigit():
-                v_room_id = interp.backend_session_id
-
-        oauth_path = f"api/v1/events/{self.event.slug}/rooms/{v_room_id}/listener-token"
+        # The v1 route resolves the Eventyay ID first. A VoxBento ID can name another room.
+        oauth_path = f"api/v1/events/{self.event.slug}/rooms/{room.pk}/listener-token"
         legacy_path = "api/v1/tokens/listener"
 
         payload = {"event_slug": self.event.slug}
@@ -310,13 +318,29 @@ class RoomInterpretationViewSet(PretalxViewSetMixin, viewsets.ViewSet):
         if error:
             return Response({"detail": error["detail"]}, status=error["status"])
 
-        if response.ok:
-            data = response.json()
-            token = data.get("listener_token") if is_oauth else data.get("token")
-            return Response({"token": token})
-        else:
+        if not response.ok:
             logger.warning("VoxBento API Error (%s) when fetching listener token.", response.status_code)
             return Response({"detail": "Failed to retrieve listener token from VoxBento."}, status=400)
+        token = _voxbento_payload(response).get("listener_token" if is_oauth else "token")
+        if not isinstance(token, str) or not token.strip():
+            return Response({"detail": "VoxBento did not return a listener token."}, status=502)
+        result = {"token": token}
+        if is_oauth:
+            # Only the server-generated destinations for this room may receive the listener token.
+            # The video client may also have schedule entries and URLs supplied by organizers.
+            with scope(event=self.event):
+                row = getattr(room, "interpretation", None)
+                if (
+                    row
+                    and row.interpreter == RoomInterpretation.INTERPRETER_VOXBENTO
+                    and not row.voxbento_state.get("removed")
+                    and str((row.backend_config or {}).get("voxbento_room_id") or "").isdecimal()
+                ):
+                    streams = attendee_language_streams(row.language_streams, event=self.event, room=room)
+                    urls = [entry["caption_ws_url"] for entry in streams if entry.get("caption_ws_url")]
+                    if urls:
+                        result["caption_ws_urls"] = urls
+        return Response(result, headers={"Cache-Control": "private, no-store"})
 
     @action(detail=False, methods=["get"], url_path="streams")
     def streams(self, request, room_pk=None, **kwargs):
@@ -332,28 +356,76 @@ class RoomInterpretationViewSet(PretalxViewSetMixin, viewsets.ViewSet):
 
     @action(detail=False, methods=["get"], url_path="booth-status")
     def booth_status(self, request, room_pk=None, **kwargs):
-        """Return live booth presence for this room from VoxBento.
-
-        Attendee-facing — no organizer auth required. Proxies to the VoxBento
-        /api/events/{slug}/booths endpoint so the frontend can show whether a
-        human interpreter is live for a given language.
-        """
-        room = self._get_room()
-        if room is None:
-            return Response({"booths": []}, status=200)
-
-        path = f"api/events/{self.event.slug}/booths"
-        response, is_oauth, error = self._make_voxbento_request("GET", path)
-
+        """Only the language and live status of this room's booths are public to attendees."""
+        room = self._ensure_room()
+        response, is_oauth, error = self._make_voxbento_request(
+            "GET",
+            f"api/v1/events/{self.event.slug}/rooms/{room.pk}",
+            legacy_path=f"api/events/{self.event.slug}/booths",
+        )
         if error or not response.ok:
-            return Response({"booths": []}, status=200)
+            return Response({"booths": []})
 
-        data = response.json()
-        booths = data.get("booths", [])
-        # Filter to only booths for this room (room_id matches)
-        room_booths = [
-            b
-            for b in booths
-            if str(b.get("room_id", "")) == str(room.pk) or str(b.get("eventyay_room_id", "")) == str(room.pk)
-        ]
-        return Response({"booths": room_booths})
+        data = _voxbento_payload(response)
+        booths = data.get("booths")
+        if not isinstance(booths, list):
+            return Response({"booths": []})
+        if is_oauth:
+            if str(data.get("eventyay_room_id")) != str(room.pk):
+                return Response({"booths": []})
+        else:
+            with scope(event=self.event):
+                legacy_id = _legacy_room_id(room)
+
+        result = []
+        for booth in booths:
+            if not isinstance(booth, dict):
+                continue
+            if not is_oauth:
+                # Older event-wide lists mix internal IDs and explicit Eventyay links.
+                linked = booth.get("eventyay_room_id")
+                if linked is not None:
+                    if str(linked) != str(room.pk):
+                        continue
+                elif str(booth.get("room_id")) != legacy_id:
+                    continue
+            code = booth.get("language" if is_oauth else "language_code")
+            if not isinstance(code, str) or not code.strip():
+                continue
+            live = booth.get("is_live") is True if is_oauth else booth.get("ingest_status") == "connected"
+            # Never forward chat, participants or the interpreter's ingest path.
+            result.append(
+                {
+                    "room_id": data.get("room_id") if is_oauth else booth.get("room_id"),
+                    "eventyay_room_id": str(room.pk),
+                    "language_code": code,
+                    "language_name": language_name_for_code(code),
+                    "type": "ai" if not is_oauth and booth.get("type") == "ai" else "human",
+                    "is_live": live,
+                    "ingest_status": "connected" if live else "disconnected",
+                }
+            )
+        return Response({"booths": result})
+
+
+def _voxbento_payload(response) -> dict:
+    try:
+        payload = response.json()
+    except ValueError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _legacy_room_id(room) -> str:
+    interpretation = get_interpretation(room)
+    if (
+        interpretation
+        and interpretation.interpreter == RoomInterpretation.INTERPRETER_VOXBENTO
+        and not interpretation.voxbento_state.get("removed")
+    ):
+        mapped = (interpretation.backend_config or {}).get("voxbento_room_id")
+        if mapped:
+            return str(mapped)
+        if interpretation.backend_session_id.isdecimal():
+            return interpretation.backend_session_id
+    return str(room.pk)
