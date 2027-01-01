@@ -165,7 +165,7 @@ class VoxbentoOAuthConnectView(EventSettingsPermissionMixin, View):
 
         # Only for returning to the initiating browser tab. Never send this identifier to the provider.
         try:
-            popup = str(UUID(request.GET["popup"]))
+            popup = UUID(request.GET["popup"]).hex
         except (KeyError, ValueError):
             popup = ""
         state = f"{event.slug}::{secrets.token_urlsafe(16)}"

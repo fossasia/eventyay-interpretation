@@ -38,7 +38,7 @@ function openVoxbentoPopup(url, width, height) {
 }
 
 document.addEventListener('click', (event) => {
-    const link = event.target.closest('.js-voxbento-popup');
+    const link = event.target.closest?.('.js-voxbento-popup');
     if (!link) return;
     event.preventDefault();
     const url = new URL(link.href);
@@ -47,8 +47,10 @@ document.addEventListener('click', (event) => {
     popupChannel?.close();
     popupChannel = null;
     popupKey = null;
-    if (window.crypto?.randomUUID) {
-        const attempt = window.crypto.randomUUID();
+    if (window.crypto?.getRandomValues) {
+        // getRandomValues is available on older browsers and HTTP development hosts too.
+        const bytes = window.crypto.getRandomValues(new Uint8Array(16));
+        const attempt = Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('');
         popupKey = 'voxbento_oauth_' + attempt;
         url.searchParams.set('popup', attempt);
         if ('BroadcastChannel' in window) {
@@ -65,6 +67,8 @@ document.addEventListener('click', (event) => {
     activePopup = openVoxbentoPopup(url.href, link.dataset.popupWidth, link.dataset.popupHeight);
     if (!activePopup) {
         popupChannel?.close();
+        popupChannel = null;
+        popupKey = null;
         // A same-origin Video iframe cannot display the external sign-in page.
         window.top.location.href = link.href;
     }

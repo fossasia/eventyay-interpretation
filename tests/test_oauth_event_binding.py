@@ -43,7 +43,7 @@ def callback(client, state, **params):
 
 
 def test_success_notifies_only_the_popup_that_started_this_attempt(organizer_client, event, attempt):
-    popup = str(uuid4())
+    popup = uuid4().hex
     url = reverse(
         "plugins:interpretation:oauth_connect", kwargs={"organizer": event.organizer.slug, "event": event.slug}
     )
