@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import logging
 from pathlib import Path
 
@@ -41,3 +43,16 @@ def test_language_map_falls_back_to_legacy_root(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "LEGACY_LANGUAGE_MAP", legacy)
     catalog = module.load_language_map()
     assert catalog["Klingon"] == "tlh"
+
+
+def test_language_map_falls_back_when_packaged_file_is_not_utf8(tmp_path, monkeypatch):
+    from interpretation import language_map as module
+
+    packaged = tmp_path / "packaged.yml"
+    packaged.write_bytes(b"Fran\xe7ais: fr\n")
+    legacy = tmp_path / "legacy.yml"
+    legacy.write_text("French: fr\n", encoding="utf-8")
+    monkeypatch.setattr(module, "PACKAGE_LANGUAGE_MAP", packaged)
+    monkeypatch.setattr(module, "LEGACY_LANGUAGE_MAP", legacy)
+
+    assert module.load_language_map() == {"French": "fr"}

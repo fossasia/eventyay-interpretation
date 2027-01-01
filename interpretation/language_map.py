@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import logging
 from importlib.resources import files
 from pathlib import Path
@@ -29,7 +31,7 @@ def load_language_map():
         except FileNotFoundError as exc:
             last_error = exc
             continue
-        except (OSError, yaml.YAMLError) as exc:
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
             last_error = exc
             continue
         if isinstance(catalog, dict):

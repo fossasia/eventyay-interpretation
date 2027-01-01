@@ -1,5 +1,7 @@
 """Tests for RoomConfigureForm."""
 
+from __future__ import annotations
+
 import pytest
 
 from interpretation.forms import RoomConfigureForm
@@ -30,6 +32,20 @@ def test_room_configure_form_lists_interpreters():
     ids = [choice[0] for choice in form.fields["interpreter"].choices]
     assert RoomInterpretation.INTERPRETER_NONE in ids
     assert RoomInterpretation.INTERPRETER_SUSI not in ids
+
+
+def test_room_source_language_uses_legacy_map_for_invalid_utf8(tmp_path, monkeypatch):
+    from interpretation import language_map
+
+    packaged = tmp_path / "packaged.yml"
+    packaged.write_bytes(b"\xff")
+    legacy = tmp_path / "legacy.yml"
+    legacy.write_text("French: fr\n", encoding="utf-8")
+    monkeypatch.setattr(language_map, "PACKAGE_LANGUAGE_MAP", packaged)
+    monkeypatch.setattr(language_map, "LEGACY_LANGUAGE_MAP", legacy)
+
+    form = RoomConfigureForm(event=_FakeEvent())
+    assert list(form.fields["source_language"].choices)[1:] == [("fr", "French (fr)")]
 
 
 @pytest.fixture
