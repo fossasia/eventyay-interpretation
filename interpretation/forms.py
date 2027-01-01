@@ -206,17 +206,26 @@ class RoomConfigureForm(forms.Form):
                 (
                     ("tiny", "tiny (Fastest)"),
                     ("base", "base"),
+                    ("small", "small"),
+                    ("medium", "medium"),
+                    ("large-v2", "large-v2"),
+                    ("large-v3", "large-v3"),
                 ),
             ),
             (
                 _("OpenAI"),
                 (
                     ("whisper-1", "whisper-1"),
-                    ("gpt-4o-realtime-preview", "gpt-4o-realtime-preview"),
-                    ("gpt-4o-mini-realtime-preview", "gpt-4o-mini-realtime-preview"),
+                    ("gpt-live-transcribe", "gpt-live-transcribe"),
                 ),
             ),
-            (_("Deepgram"), (("nova-2", "nova-2"),)),
+            (
+                _("Deepgram"),
+                (
+                    ("nova-3", "nova-3"),
+                    ("nova-2", "nova-2"),
+                ),
+            ),
             (
                 _("NVIDIA"),
                 (
@@ -300,8 +309,6 @@ class RoomConfigureForm(forms.Form):
                 (
                     ("gpt-4o", "gpt-4o"),
                     ("gpt-4o-mini", "gpt-4o-mini"),
-                    ("gpt-4-turbo", "gpt-4-turbo"),
-                    ("gpt-4o-mini-realtime-preview", "gpt-4o-mini-realtime-preview"),
                 ),
             ),
             (
