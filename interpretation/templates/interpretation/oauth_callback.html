@@ -7,7 +7,7 @@
     <title>{% trans "VoxBento Authentication" %}</title>
     <link rel="stylesheet" href="{% static 'interpretation/css/oauth_popup.css' %}">
 </head>
-<body id="oauth-callback-body" data-redirect-url="{{ redirect_url }}" data-success="{% if success %}true{% else %}false{% endif %}">
+<body id="oauth-callback-body" data-popup="{{ popup }}" data-redirect-url="{{ redirect_url }}" data-success="{% if success %}true{% else %}false{% endif %}">
     <div class="card">
         {% if success %}
             <div class="icon-circle icon-success">✓</div>
@@ -26,6 +26,6 @@
             {% trans "Click here to return to Eventyay" %}
         </a>
     </div>
-    <script src="{% static 'interpretation/js/oauth_callback.js' %}"></script>
+    <script type="module" src="{% static 'interpretation/js/oauth_callback.js' %}?v=20270101_popup"></script>
 </body>
 </html>

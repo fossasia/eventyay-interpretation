@@ -3,38 +3,33 @@ document.addEventListener("DOMContentLoaded", function () {
     const redirectUrl = bodyEl ? bodyEl.getAttribute("data-redirect-url") : "";
     const isSuccess = bodyEl && bodyEl.id === "oauth-callback-body" && bodyEl.getAttribute("data-success") === "true";
 
-    // 1. Notify listeners and reload dashboard ONLY on successful authentication
     if (isSuccess) {
-        try {
-            if (typeof BroadcastChannel !== "undefined") {
-                try {
-                    const bcPrimary = new BroadcastChannel("voxbento_oauth");
-                    bcPrimary.postMessage("oauth_complete");
-                } catch (e) {}
-                try {
-                    const bcLegacy = new BroadcastChannel("oauth_channel");
-                    bcLegacy.postMessage("oauth_complete");
-                } catch (e) {}
-            }
-        } catch (e) {
-            console.error("BroadcastChannel error:", e);
+        const attempt = bodyEl.dataset.popup;
+        if (!attempt && !window.opener && redirectUrl) {
+            window.location.replace(redirectUrl);
+            return;
         }
-
-        try {
-            if (window.opener && !window.opener.closed) {
-                window.opener.postMessage("oauth_complete", window.location.origin);
-                try {
-                    window.opener.location.reload();
-                } catch (e) {
-                    // Cross-origin opener error ignore
+        if (attempt) {
+            const key = 'voxbento_oauth_' + attempt;
+            try {
+                if ('BroadcastChannel' in window) {
+                    const channel = new BroadcastChannel(key);
+                    channel.postMessage('oauth_complete');
+                    channel.close();
+                } else {
+                    // Only a completion signal. Never put authorization data in browser storage.
+                    localStorage.setItem(key, 'oauth_complete');
+                    localStorage.removeItem(key);
                 }
+            } catch (error) {
+                console.warn('Could not notify the VoxBento sign-in tab.', error);
             }
-        } catch (e) {
-            console.error("Opener notification error:", e);
+        }
+        if (window.opener && !window.opener.closed) {
+            window.opener.postMessage('oauth_complete', window.location.origin);
         }
     }
 
-    // 2. Attach click handler to Close Window button
     const closeBtn = document.getElementById("btn-close-window");
     if (closeBtn) {
         closeBtn.addEventListener("click", function () {
@@ -47,12 +42,9 @@ document.addEventListener("DOMContentLoaded", function () {
         });
     }
 
-    // 3. Auto-close only on successful connection in a popup
     if (isSuccess) {
         setTimeout(function () {
-            try {
-                window.close();
-            } catch (e) {}
+            window.close();
 
             // Fallback for full tabs where window.close is forbidden: navigate to redirectUrl
             setTimeout(function () {
