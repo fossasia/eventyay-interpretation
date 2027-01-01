@@ -54,7 +54,7 @@ def test_duplicate_slugs_resolve_session_event(organizer_client, event, attempt,
     token_response.json.return_value = {
         "access_token": "access-token",
         "refresh_token": "refresh-token",
-        "event": event.slug,
+        "event": voxbento_slug,
     }
     with (
         patch("interpretation.views_oauth.requests.post", return_value=token_response) as exchange,
@@ -156,7 +156,7 @@ def test_saved_grant_is_synchronized_if_cache_lock_expires(
     organizer_client, event, attempt, django_capture_on_commit_callbacks
 ):
     token_response = Mock()
-    token_response.json.return_value = {"access_token": "access-token"}
+    token_response.json.return_value = {"access_token": "access-token", "refresh_token": "refresh-token"}
 
     @contextmanager
     def expired_lock():
@@ -215,7 +215,7 @@ def test_legacy_grant_keeps_event_slug_on_reconnect(organizer_client, event, dja
     assert attempt["voxbento_event_slug"] == event.slug
 
     token_response = Mock()
-    token_response.json.return_value = {"access_token": "new-access-token"}
+    token_response.json.return_value = {"access_token": "new-access-token", "refresh_token": "new-refresh-token"}
     with (
         patch("interpretation.views_oauth.requests.post", return_value=token_response) as exchange,
         patch("interpretation.views_oauth._get_cache_lock", return_value=nullcontext()),
@@ -304,8 +304,10 @@ def test_connect_requests_all_permissions_at_the_configured_origin(organizer_cli
 def test_incomplete_exchange_preserves_working_setup(
     organizer_client, event, attempt, change, message, django_capture_on_commit_callbacks
 ):
+    voxbento_slug = organizer_client.session[f"voxbento_oauth_state:{attempt}"]["voxbento_event_slug"]
     grant = VoxbentoOAuthGrant.objects.create(
         event=event,
+        voxbento_event_slug=voxbento_slug,
         access_token="working",
         refresh_token="previous",
         event_provisioned=True,
@@ -314,7 +316,7 @@ def test_incomplete_exchange_preserves_working_setup(
     )
     response = Mock()
     response.json.return_value = {
-        "event": event.slug,
+        "event": voxbento_slug,
         "access_token": "unused",
         "refresh_token": "new",
         **change,
@@ -347,8 +349,10 @@ def test_reconnect_retires_only_the_replaced_grant_after_save(
         if release_fails:
             raise redis.exceptions.LockNotOwnedError("Lease expired after save")
 
+    voxbento_slug = organizer_client.session[f"voxbento_oauth_state:{attempt}"]["voxbento_event_slug"]
     grant = VoxbentoOAuthGrant.objects.create(
         event=event,
+        voxbento_event_slug=voxbento_slug,
         access_token="working",
         refresh_token="previous",
         event_provisioned=True,
@@ -360,7 +364,7 @@ def test_reconnect_retires_only_the_replaced_grant_after_save(
         webhook_subscription_failed=True,
     )
     response = Mock()
-    response.json.return_value = {"event": event.slug, "access_token": "replacement", "refresh_token": "renew"}
+    response.json.return_value = {"event": voxbento_slug, "access_token": "replacement", "refresh_token": "renew"}
     with (
         patch("interpretation.views_oauth._get_cache_lock", return_value=lock()),
         patch("interpretation.views_oauth.requests.post", side_effect=[response, requests.Timeout()]) as post,
