@@ -230,10 +230,11 @@ def check_voxbento_oauth_connection(event: Event, grant) -> None:
     if not base_url:
         raise VoxbentoError(_("The VoxBento Base URL is not configured."))
 
+    voxbento_slug = get_voxbento_event_slug(event)
     try:
         access_token = get_valid_access_token(grant.id)
         resp = requests.get(
-            f"{base_url.rstrip('/')}/api/v1/events/{event.slug}",
+            f"{base_url.rstrip('/')}/api/v1/events/{voxbento_slug}",
             headers={"Authorization": f"Bearer {access_token}"},
             timeout=5.0,
             allow_redirects=False,
@@ -379,7 +380,8 @@ def get_voxbento_room(event: Event, room_id: int, access_token: str | None = Non
     if not access_token or not base_url:
         raise requests.RequestException("Not connected to VoxBento.")
 
-    api_url = f"{base_url.rstrip('/')}/api/v1/events/{event.slug}/rooms/{room_id}"
+    voxbento_slug = get_voxbento_event_slug(event)
+    api_url = f"{base_url.rstrip('/')}/api/v1/events/{voxbento_slug}/rooms/{room_id}"
     resp = requests.get(api_url, headers={"Authorization": f"Bearer {access_token}"}, timeout=5.0)
     if resp.status_code == 405:
         raise VoxbentoRoomReadUnsupported
