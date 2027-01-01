@@ -130,3 +130,22 @@ def test_room_configure_form_validates_translation_fields(connected_event):
         },
     )
     assert form.is_valid()
+
+
+def test_room_configure_form_model_choices_match_voxbento():
+    form = RoomConfigureForm(event=_FakeEvent())
+    transcription_by_group = {
+        str(group): [value for value, _label in options]
+        for group, options in form.fields["transcription_model"].choices
+        if isinstance(options, (list, tuple))
+    }
+    assert transcription_by_group["Local"] == ["tiny", "base", "small", "medium", "large-v2", "large-v3"]
+    assert transcription_by_group["OpenAI"] == ["whisper-1", "gpt-live-transcribe"]
+    assert transcription_by_group["Deepgram"] == ["nova-3", "nova-2"]
+
+    translation_by_group = {
+        str(group): [value for value, _label in options]
+        for group, options in form.fields["translation_model"].choices
+        if isinstance(options, (list, tuple))
+    }
+    assert translation_by_group["OpenAI"] == ["gpt-4o", "gpt-4o-mini"]
