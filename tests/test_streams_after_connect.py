@@ -22,8 +22,9 @@ HIDDEN_NOTICE = b"video rooms still show the languages from their own room setti
 
 
 def test_connecting_shows_the_languages_in_the_video_rooms(organizer_client, event, attempt):  # noqa: F811
+    voxbento_slug = organizer_client.session[f"voxbento_oauth_state:{attempt}"]["voxbento_event_slug"]
     token = Mock()
-    token.json.return_value = {"access_token": "a", "refresh_token": "r", "event": event.slug}
+    token.json.return_value = {"access_token": "a", "refresh_token": "r", "event": voxbento_slug}
     with (
         patch("interpretation.views_oauth.requests.post", return_value=token),
         patch("interpretation.views_oauth._get_cache_lock", return_value=nullcontext()),

@@ -12,6 +12,7 @@ from rest_framework.response import Response
 from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
 
 from .backends.registry import get_backend
+from .backends.voxbento_api import get_voxbento_event_slug
 from .models import RoomInterpretation
 from .room_control import (
     clear_room_interpretation_setup,
@@ -219,7 +220,14 @@ class RoomInterpretationViewSet(PretalxViewSetMixin, viewsets.ViewSet):
             payload["warning"] = result.warning
         return Response(payload)
 
-    def _make_voxbento_request(self, method, oauth_path, legacy_path=None, **kwargs):
+    def _make_voxbento_request(
+        self,
+        method,
+        oauth_path,
+        legacy_path=None,
+        legacy_json=None,
+        **kwargs,
+    ):
         import requests
 
         from .backends.voxbento_credentials import VoxbentoError, get_voxbento_api_key, get_voxbento_server_url
@@ -254,6 +262,8 @@ class RoomInterpretationViewSet(PretalxViewSetMixin, viewsets.ViewSet):
             return None, False, {"detail": "VoxBento is not configured for this event.", "status": 400}
 
         path = oauth_path if is_oauth else (legacy_path or oauth_path)
+        if not is_oauth and legacy_json is not None:
+            kwargs["json"] = legacy_json
         url = f"{base_url.rstrip('/')}/{path.lstrip('/')}"
 
         headers = kwargs.pop("headers", {})
@@ -299,12 +309,18 @@ class RoomInterpretationViewSet(PretalxViewSetMixin, viewsets.ViewSet):
             elif interp.backend_session_id and interp.backend_session_id.isdigit():
                 v_room_id = interp.backend_session_id
 
-        oauth_path = f"api/v1/events/{self.event.slug}/rooms/{v_room_id}/listener-token"
+        voxbento_event_slug = get_voxbento_event_slug(self.event)
+        oauth_path = f"api/v1/events/{voxbento_event_slug}/rooms/{v_room_id}/listener-token"
         legacy_path = "api/v1/tokens/listener"
 
-        payload = {"event_slug": self.event.slug}
+        payload = {"event_slug": voxbento_event_slug}
+        legacy_payload = {"event_slug": self.event.slug}
         response, is_oauth, error = self._make_voxbento_request(
-            "POST", oauth_path, legacy_path=legacy_path, json=payload
+            "POST",
+            oauth_path,
+            legacy_path=legacy_path,
+            legacy_json=legacy_payload,
+            json=payload,
         )
 
         if error:
@@ -342,8 +358,10 @@ class RoomInterpretationViewSet(PretalxViewSetMixin, viewsets.ViewSet):
         if room is None:
             return Response({"booths": []}, status=200)
 
-        path = f"api/events/{self.event.slug}/booths"
-        response, is_oauth, error = self._make_voxbento_request("GET", path)
+        voxbento_event_slug = get_voxbento_event_slug(self.event)
+        path = f"api/events/{voxbento_event_slug}/booths"
+        legacy_path = f"api/events/{self.event.slug}/booths"
+        response, is_oauth, error = self._make_voxbento_request("GET", path, legacy_path=legacy_path)
 
         if error or not response.ok:
             return Response({"booths": []}, status=200)

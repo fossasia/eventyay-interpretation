@@ -4,7 +4,7 @@ import json
 import logging
 import time
 
-from django.db import transaction
+from django.db import models, transaction
 from django.http import HttpResponse, JsonResponse
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_exempt
@@ -131,7 +131,9 @@ class VoxbentoWebhookReceiverView(View):
         signed_prefix = f"{timestamp}.".encode()
         received = signature.encode("utf-8")
         grants = (
-            VoxbentoOAuthGrant.objects.filter(event__slug=event_slug)
+            VoxbentoOAuthGrant.objects.filter(
+                models.Q(voxbento_event_slug=event_slug) | models.Q(voxbento_event_slug="", event__slug=event_slug)
+            )
             .select_related("event")
             .order_by("is_disconnected", "pk")[:MAX_GRANTS_PER_SLUG]
         )

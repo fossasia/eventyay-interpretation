@@ -7,6 +7,7 @@ from django.utils.translation import gettext, gettext_lazy as _
 
 from ..models import RoomInterpretation
 from .base import InterpreterBackend
+from .voxbento_api import get_voxbento_event_slug
 from .voxbento_credentials import (
     VoxbentoError,
     clear_voxbento_credentials,
@@ -48,11 +49,16 @@ class VoxbentoBackend(InterpreterBackend):
         if not base_url or interpretation is None or interpretation.interpreter != self.id:
             return "", ""
         base = base_url.rstrip("/")
-        if interpretation.backend_session_id:
+        voxbento_event_slug = get_voxbento_event_slug(event)
+        room_ref = None
+        if interpretation.backend_session_id and interpretation.backend_session_id.isdigit():
             room_ref = interpretation.backend_session_id
-            url = f"{base}/workspace/events/by-slug/{event.slug}/rooms/{room_ref}/?by=id"
+        elif interpretation.backend_config and interpretation.backend_config.get("voxbento_room_id"):
+            room_ref = str(interpretation.backend_config["voxbento_room_id"])
+        if room_ref:
+            url = f"{base}/workspace/events/by-slug/{voxbento_event_slug}/rooms/{room_ref}/?by=id"
         else:
-            url = f"{base}/workspace/events/by-slug/{event.slug}/rooms/by-eventyay/{room.pk}/"
+            url = f"{base}/workspace/events/by-slug/{voxbento_event_slug}/rooms/by-eventyay/{room.pk}/"
         return url, str(gettext("Open VoxBento"))
 
     def is_configured(self, event) -> bool:
@@ -66,7 +72,7 @@ class VoxbentoBackend(InterpreterBackend):
         # We don't need to push stream ingest to VoxBento from Eventyay because
         # VoxBento is an interpreter console where interpreters speak directly.
         # So starting the session here just marks the room as active.
-        return f"{event.slug}-{interpretation.room_id}"
+        return f"{get_voxbento_event_slug(event)}-{interpretation.room_id}"
 
     def sync_booths(self, event, interpretation) -> int:
         from interpretation.room_sync import ActiveSessionConflict

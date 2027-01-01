@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import pytest
 from django.urls import reverse
+from eventyay.base.models import Event, Organizer
 
 from interpretation import views_webhooks
 from interpretation.models import RoomInterpretation, VoxbentoOAuthGrant
@@ -32,11 +33,12 @@ def interpretation(connected_room):
 
 
 def _post_webhook(client, event, room, event_type, **data):
+    event_slug = data.pop("voxbento_event_slug", event.slug)
     body = json.dumps(
         {
             "event_type": event_type,
-            "event_slug": event.slug,
-            "data": {"booth_id": f"{event.slug}-{room.pk}-en", **data},
+            "event_slug": event_slug,
+            "data": {"booth_id": f"{event_slug}-{room.pk}-en", **data},
         }
     )
     timestamp = int(time.time())
@@ -106,6 +108,23 @@ def test_interpreter_joined_returns_ok(client, event, connected_room, interpreta
     assert interpretation.backend_config["active_interpreters"][0]["participant_id"] == "p1"
 
 
+def test_webhook_resolves_persisted_unique_slug(client, event, connected_room, grant):
+    voxbento_slug = "other-organizer-same-event-123"
+    grant.voxbento_event_slug = voxbento_slug
+    grant.save(update_fields=["voxbento_event_slug"])
+
+    response = _post_webhook(
+        client,
+        event,
+        connected_room,
+        "booth.transcription.started",
+        voxbento_event_slug=voxbento_slug,
+        session_id="sess-unique",
+    )
+
+    assert response.status_code == 200
+
+
 def test_webhook_is_accepted_but_ignored_after_the_organizer_disconnects(
     client, event, connected_room, interpretation, grant
 ):
@@ -133,7 +152,6 @@ def test_wrong_signature_for_a_disconnected_event_is_rejected(client, event, gra
 
 
 def test_connected_event_wins_over_a_disconnected_one_with_the_same_slug_and_secret(client, event, grant):
-    from eventyay.base.models import Event, Organizer
 
     other_event = Event.objects.create(
         organizer=Organizer.objects.create(name="Other Organizer", slug="otherorg"),
@@ -190,7 +208,6 @@ def test_null_data_with_a_valid_signature_is_ignored(client, event, grant):
 def test_same_event_slug_under_two_organizers_still_reaches_the_right_event(
     client, event, connected_room, interpretation, grant
 ):
-    from eventyay.base.models import Event, Organizer
 
     other_organizer = Organizer.objects.create(name="Other Organizer", slug="otherorg")
     other_event = Event.objects.create(
@@ -215,7 +232,6 @@ def test_same_event_slug_under_two_organizers_still_reaches_the_right_event(
 
 
 def test_same_event_slug_is_resolved_to_the_grant_whose_secret_signed_the_request(client, event, grant):
-    from eventyay.base.models import Event, Organizer
 
     other_organizer = Organizer.objects.create(name="Other Organizer", slug="otherorg")
     other_event = Event.objects.create(
@@ -299,7 +315,6 @@ def test_oversized_body_is_rejected_before_any_signature_work(client, event, gra
 
 
 def test_only_a_bounded_number_of_grants_are_checked_per_request(client, event, grant):
-    from eventyay.base.models import Event, Organizer
 
     other_organizer = Organizer.objects.create(name="Other Organizer", slug="otherorg")
     other_event = Event.objects.create(
