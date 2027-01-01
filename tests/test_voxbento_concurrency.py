@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import json
 from contextlib import nullcontext
 from datetime import timedelta
@@ -5,9 +7,16 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+import redis.exceptions
 import requests
 from django.urls import reverse
 from django.utils import timezone
+from django_scopes import scope
+from eventyay.base.settings import GlobalSettingsObject
+
+from interpretation.backends.voxbento_credentials import VoxbentoError, clear_voxbento_credentials
+from interpretation.backends.voxbento_oauth import VoxbentoReauthorizationRequired, get_valid_access_token
+from interpretation.models import VoxbentoOAuthGrant
 
 
 @pytest.fixture
@@ -16,11 +25,32 @@ def empty_event(event):
 
 
 @pytest.mark.django_db
-def test_voxbento_disconnect_concurrency(empty_event):
-    import redis.exceptions
+@pytest.mark.parametrize("reconnected", [False, True])
+def test_refresh_rejection_only_invalidates_the_pair_it_tried(event, reconnected):
+    event.settings.set("interpretation_voxbento_base_url", "https://voxbento.test")
+    with scope(event=event):
+        grant = VoxbentoOAuthGrant.objects.create(event=event, access_token="old", refresh_token="old-refresh")
 
-    from interpretation.backends.voxbento_credentials import VoxbentoError, clear_voxbento_credentials
-    from interpretation.models import VoxbentoOAuthGrant
+    def reject(*args):
+        if reconnected:
+            with scope(event=event):
+                VoxbentoOAuthGrant.objects.filter(event=event).update(
+                    access_token="replacement", refresh_token="replacement-refresh"
+                )
+        raise VoxbentoReauthorizationRequired("Old pair revoked")
+
+    with (
+        patch("interpretation.backends.voxbento_oauth.call_voxbento_refresh", side_effect=reject),
+        pytest.raises(VoxbentoReauthorizationRequired),
+    ):
+        get_valid_access_token(grant.pk)
+    grant.refresh_from_db()
+    assert grant.needs_reauth is not reconnected
+    assert grant.access_token == ("replacement" if reconnected else "old")
+
+
+@pytest.mark.django_db
+def test_voxbento_disconnect_concurrency(empty_event):
 
     grant = VoxbentoOAuthGrant(event=empty_event)
     grant.save()
@@ -35,13 +65,6 @@ def test_voxbento_disconnect_concurrency(empty_event):
 
 @pytest.mark.django_db
 def test_voxbento_refresh_disconnect_concurrency(empty_event):
-    from datetime import timedelta
-
-    from django.utils import timezone
-
-    from interpretation.backends.voxbento_oauth import VoxbentoReauthorizationRequired, get_valid_access_token
-    from interpretation.models import VoxbentoOAuthGrant
-
     gs = type("GS", (), {"settings": {"voxbento_client_id": "test", "voxbento_client_secret": "secret"}})()
 
     empty_event.settings.set("interpretation_voxbento_base_url", "https://voxbento.test")
@@ -75,8 +98,6 @@ def test_voxbento_refresh_disconnect_concurrency(empty_event):
 
 @pytest.mark.django_db
 def test_voxbento_refresh_uses_extended_timeout_and_lock(empty_event):
-    from interpretation.backends.voxbento_oauth import get_valid_access_token
-    from interpretation.models import VoxbentoOAuthGrant
 
     gs = type("GS", (), {"settings": {"voxbento_client_id": "test", "voxbento_client_secret": "secret"}})()
     empty_event.settings.set("interpretation_voxbento_base_url", "https://voxbento.test")
@@ -113,10 +134,6 @@ def test_voxbento_refresh_uses_extended_timeout_and_lock(empty_event):
 def test_disconnect_and_callback_wait_longer_than_refresh_lease(
     organizer_client, event, django_capture_on_commit_callbacks
 ):
-    from eventyay.base.settings import GlobalSettingsObject
-
-    from interpretation.backends.voxbento_credentials import clear_voxbento_credentials
-    from interpretation.models import VoxbentoOAuthGrant
 
     settings = GlobalSettingsObject().settings
     settings.set("voxbento_client_id", "test-client")

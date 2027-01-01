@@ -1,0 +1,29 @@
+{% load i18n static %}
+{% get_current_language as LANGUAGE_CODE %}
+<!DOCTYPE html>
+<html lang="{{ LANGUAGE_CODE }}">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{% trans "Permission needed" %}</title>
+    <link rel="stylesheet" href="{% static 'interpretation/css/oauth_popup.css' %}">
+</head>
+<body>
+    <div class="card">
+        <div class="icon-circle icon-warning" aria-hidden="true">⚠</div>
+        <h3>{% trans "You can't manage interpretation for this event" %}</h3>
+        <p>
+            {% blocktrans trimmed with permission=permission_label %}
+                To connect VoxBento or change interpretation settings, you need to be in a team with the
+                “{{ permission }}” permission for this event.
+            {% endblocktrans %}
+        </p>
+        <p>
+            {% blocktrans trimmed with email=request.user.email %}
+                You are signed in as {{ email }}. Ask an administrator of this organizer to add this account
+                to a team with that permission, then reload the page.
+            {% endblocktrans %}
+        </p>
+    </div>
+</body>
+</html>

@@ -11,8 +11,11 @@
     <div class="card">
         {% if success %}
             <div class="icon-circle icon-success">✓</div>
-            <h3>{% trans "Connected to VoxBento" %}</h3>
-            <p>{% trans "Authentication was successful! You can close this window now." %}</p>
+            <h3>{% trans "VoxBento authorized" %}</h3>
+            <p>{% trans "Check Services in Eventyay for room and webhook setup. You can close this window." %}</p>
+        {% elif cancelled %}
+            <h3>{% trans "Connection cancelled" %}</h3>
+            <p>{% trans "Your existing settings are unchanged. You can close this window." %}</p>
         {% else %}
             <div class="icon-circle icon-error">✕</div>
             <h3>{% trans "Connection Failed" %}</h3>

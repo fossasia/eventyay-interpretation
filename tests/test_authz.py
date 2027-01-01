@@ -1,7 +1,10 @@
 """Authorization tests for interpretation commons views."""
 
+from __future__ import annotations
+
 import pytest
 from django.contrib.auth import get_user_model
+from django.urls import reverse
 
 pytestmark = pytest.mark.django_db
 
@@ -54,6 +57,21 @@ def test_restricted_user_denied_dashboard(restricted_client, dashboard_url):
     response = restricted_client.get(dashboard_url)
 
     assert response.status_code in {403, 302}
+
+
+@pytest.mark.parametrize("page", ["dashboard", "interpreters", "rooms", "oauth_connect"])
+def test_a_member_without_the_settings_permission_is_told_what_is_missing(restricted_client, event, page):
+    url = reverse(f"plugins:interpretation:{page}", kwargs={"organizer": event.organizer.slug, "event": event.slug})
+
+    response = restricted_client.get(url)
+
+    assert response.status_code == 403
+    content = response.content.decode()
+    assert "Can change event settings" in content
+    assert "restricted@example.com" in content
+    # The Video organizer area shows these pages in a frame.
+    assert response["X-Frame-Options"] == "SAMEORIGIN"
+    assert "frame-ancestors 'self'" in response["Content-Security-Policy"]
 
 
 def test_restricted_user_denied_interpretation_streams_api(restricted_client, event, room):
@@ -394,6 +412,22 @@ def test_dashboard_no_inline_scripts_or_handlers(organizer_client, dashboard_url
 
     # Check for forbidden inline event handlers on any element
     assert not re.search(r'\bon[a-z]+\s*=\s*"[^"]*window\.open', content)
+
+
+@pytest.mark.parametrize("needs_reauth", [False, True])
+def test_dashboard_shows_switch_account_when_connected(organizer_client, event, dashboard_url, needs_reauth):
+    from eventyay.base.settings import GlobalSettingsObject
+
+    from interpretation.models import VoxbentoOAuthGrant
+
+    gs = GlobalSettingsObject()
+    gs.settings.set("voxbento_client_id", "test_client_id")
+    gs.settings.set("voxbento_base_url", "https://voxbento.example.com")
+    VoxbentoOAuthGrant.objects.create(event=event, access_token="a", needs_reauth=needs_reauth)
+
+    content = organizer_client.get(dashboard_url).content.decode("utf-8")
+    # An expired login asks the organizer to reconnect, so the button must be there to do it.
+    assert 'id="btn-reconnect-voxbento"' in content
 
 
 def test_oauth_overlapping_attempts_do_not_overwrite_state(organizer_client, event):
