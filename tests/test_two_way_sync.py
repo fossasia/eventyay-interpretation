@@ -674,7 +674,8 @@ def test_a_sync_that_cannot_finish_is_tried_again(synced_room, voxbento):
         assert sync(synced_room) is True
 
 
-def test_an_older_sync_does_not_undo_a_newer_rename(synced_room, voxbento):
+@pytest.mark.parametrize("switch", [False, True])
+def test_an_older_sync_does_not_undo_a_newer_rename(event, synced_room, voxbento, switch):
     Room.objects.filter(pk=synced_room.pk).update(name="Alpha")
     real_put = voxbento.put
 
@@ -682,6 +683,8 @@ def test_an_older_sync_does_not_undo_a_newer_rename(synced_room, voxbento):
         if not put.done:
             put.done = True
             # Another sync renames the room to Beta and finishes before this request arrives.
+            if switch:
+                event.settings.set(SETTING_USE_PLUGIN_STREAMS, False)
             Room.objects.filter(pk=synced_room.pk).update(name="Beta")
             agreed = interpretation_of(synced_room).voxbento_state["synced"]
             RoomInterpretation.objects.filter(room=synced_room).update(
@@ -750,3 +753,39 @@ def test_an_answer_for_an_old_connection_keeps_the_new_one(synced_room, voxbento
         room_sync.get_voxbento_room(synced_room.event, synced_room.pk, access_token="token")
     grant.refresh_from_db()
     assert (grant.access_token, grant.is_disconnected, grant.needs_reauth) == ("new", False, False)
+
+
+def test_removal_before_the_first_post_upgrade_plugin_sync(synced_room, voxbento):
+    state = interpretation_of(synced_room).voxbento_state
+    state.pop("plugin_streams")
+    RoomInterpretation.objects.filter(room=synced_room).update(voxbento_state=state)
+    enable(synced_room)
+    assert in_voxbento(voxbento, synced_room)["target_languages"] == []
+
+
+def test_failed_switch_to_video_does_not_turn_new_additions_into_inherited_booths(event, synced_room, voxbento):
+    event.settings.set(SETTING_USE_PLUGIN_STREAMS, False)
+    modules = [{"type": "livestream.native", "config": {"languageUrls": [{"language": "German"}]}}]
+    Room.objects.filter(pk=synced_room.pk).update(module_config=modules)
+    with patch.object(room_sync, "_save", side_effect=RuntimeError("Interrupted")), pytest.raises(RuntimeError):
+        sync(synced_room)
+    Room.objects.filter(pk=synced_room.pk).update(module_config=[])
+    sync(synced_room)
+    assert in_voxbento(voxbento, synced_room)["target_languages"] == ["fr"]
+
+
+@pytest.mark.parametrize("switch", [False, True])
+def test_video_removal_or_switch_before_the_first_post_upgrade_sync(event, room, grant, voxbento, switch):
+    if switch:
+        event.settings.set(SETTING_USE_PLUGIN_STREAMS, True)
+        enable(room, "French")
+    else:
+        event.settings.set(SETTING_USE_PLUGIN_STREAMS, False)
+        legacy_room(room)
+    state = interpretation_of(room).voxbento_state
+    state.pop("plugin_streams")
+    RoomInterpretation.objects.filter(room=room).update(voxbento_state=state)
+    event.settings.set(SETTING_USE_PLUGIN_STREAMS, False)
+    room.module_config = []
+    room.save()
+    assert in_voxbento(voxbento, room)["target_languages"] == (["fr"] if switch else [])

@@ -432,7 +432,7 @@ def sync_room(event: Event, room: Room, being_saved: bool = False) -> bool:
                 room.refresh_from_db()
             current_source = use_plugin_language_streams(event)
             if current_source != plugin_streams:
-                sent = {}
+                sent.pop("target_languages", None)
                 plugin_streams = current_source
         interpretation = RoomInterpretation.objects.filter(room_id=room.pk).first()
         saved = (interpretation.voxbento_state or {}) if interpretation else {}
@@ -473,13 +473,18 @@ def sync_room(event: Event, room: Room, being_saved: bool = False) -> bool:
             ours = set(local["target_languages"])
             # Use the actual booths here. The old video list can omit inherited languages.
             remote_languages = set(remote["target_languages"])
-            if not plugin_streams:
-                # Keep inherited booths until removed in VoxBento or managed in the video room.
-                keep = saved.get("retained_languages", []) if saved.get("plugin_streams") is False else remote_languages
+            previous_source = saved.get("plugin_streams")
+            if synced and previous_source is None:
+                # Older records have no source. Treat the first edit as a switch only
+                # when the other list matches the last agreed languages.
+                other = local_state(event, room, interpretation, not plugin_streams)
+                switched = other["target_languages"] == synced["target_languages"]
+                previous_source = not plugin_streams if switched else plugin_streams
+            if not plugin_streams and (not synced or previous_source is False):
+                keep = saved.get("retained_languages", []) if synced else remote_languages
                 merged["target_languages"] = sorted(ours | remote_languages.intersection(keep))
-            elif synced and saved.get("plugin_streams") is not True:
-                # A missing source marker predates this feature. Only a language we saw in the
-                # new list and lost during a retry counts as a removal on the first sync.
+            elif synced and previous_source != plugin_streams:
+                # On either switch, distinguish our own unacknowledged additions from inherited booths.
                 pending = set(saved.get("pending_languages", []))
                 merged["target_languages"] = sorted(ours | (remote_languages - pending))
                 additions = ours - remote_languages - pending
