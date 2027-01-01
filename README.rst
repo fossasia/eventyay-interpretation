@@ -28,11 +28,21 @@ An administrator does this once per server:
 
 1. In VoxBento, create an app in the developer dashboard (``/developer``). Its redirect URI is the address of your
    eventyay followed by ``/interpretation/voxbento/oauth/callback/``.
-2. Add the app's client ID to ``OAUTH_TRUSTED_CLIENT_IDS`` in VoxBento's settings and restart VoxBento.
-3. In eventyay's global settings, enter the VoxBento base URL, the client ID and the client secret.
+2. In eventyay's global settings, enter the VoxBento base URL, the client ID and the client secret.
 
-Then enable the plugin for an event, open its Interpretation page and choose *Connect*. The event's rooms and languages
-are set up in VoxBento by themselves.
+By default, the VoxBento event needs the same slug. Give the connecting account the *Event owner* role for the
+whole event on its *Team* page. A room coordinator cannot grant all the required permissions.
+Only add a confidential client to ``OAUTH_TRUSTED_CLIENT_IDS`` if you trust that server to check organizers for
+every event slug. Trusted clients can create events and grant ownership.
+
+Enable the plugin, then open *Video → Interpretation → Services*. Review your eventyay teams first. During setup
+the active members who can change this event's settings are added as VoxBento event owners. Removing access in
+eventyay does not remove those roles in VoxBento.
+
+Choose *Connect* and check the account and event before approving. On the VoxBento authorization page,
+choose *Switch account* if you see the wrong account.
+After authorization, check Services for room and webhook setup. A cancelled or incomplete authorization leaves
+the current connection in place.
 
 To run both on one machine, give VoxBento another port than 8000 and set ``ENVIRONMENT=development`` in its ``.env``. If
 eventyay runs in Docker Desktop, still enter ``http://localhost:<port>`` as the base URL: the browser needs that address,

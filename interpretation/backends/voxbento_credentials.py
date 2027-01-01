@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import logging
 import os
 import socket
 from urllib.parse import urlparse
 
 import requests
 from eventyay.base.models import Event
+from eventyay.base.settings import GlobalSettingsObject
+
+logger = logging.getLogger(__name__)
 
 SETTING_VOXBENTO_BASE_URL = "interpretation_voxbento_base_url"
 SETTING_VOXBENTO_API_KEY = "interpretation_voxbento_api_key"
@@ -28,11 +32,9 @@ class VoxbentoError(Exception):
 
 
 def get_voxbento_base_url(event: Event) -> str:
-    from eventyay.base.settings import GlobalSettingsObject
-
     # Check Global Settings first
     gs = GlobalSettingsObject().settings
-    global_url = gs.get("voxbento_base_url", "")
+    global_url = (gs.get("voxbento_base_url", "") or "").strip()
 
     # Fallback to legacy event-level settings
     url = global_url or event.settings.get(SETTING_VOXBENTO_BASE_URL, default="", as_type=str).strip()
@@ -44,7 +46,7 @@ def get_voxbento_base_url(event: Event) -> str:
     if parsed.scheme != "https" and parsed.hostname not in LOCAL_HOSTS:
         raise VoxbentoError("VoxBento Base URL must use HTTPS unless running locally.")
 
-    return url
+    return url.rstrip("/")
 
 
 def get_voxbento_server_url(event: Event) -> str:
@@ -101,6 +103,30 @@ def webhook_used_by_other_event(grant, subscription_id) -> bool:
     )
 
 
+def revoke_voxbento_token(base_url: str, token: str, event_id: int) -> None:
+    """Retire only this token pair. Other events can share the webhook."""
+    settings = GlobalSettingsObject().settings
+    client_id = settings.get("voxbento_client_id", "")
+    if not (base_url and token and client_id):
+        return
+    try:
+        response = requests.post(
+            f"{base_url.rstrip('/')}/oauth/revoke",
+            data={
+                "token": token,
+                "client_id": client_id,
+                "client_secret": settings.get("voxbento_client_secret", ""),
+            },
+            timeout=(3.0, 5.0),
+            allow_redirects=False,
+        )
+        if response.ok and not response.is_redirect:
+            return
+    except requests.RequestException:
+        pass
+    logger.warning("Could not revoke the previous VoxBento token for event %s", event_id)
+
+
 def clear_voxbento_credentials(event: Event) -> None:
     try:
         base_url = get_voxbento_server_url(event)
@@ -117,13 +143,7 @@ def clear_voxbento_credentials(event: Event) -> None:
         grant = None
 
     if grant:
-        import logging
-
-        import requests
-
         from .voxbento_oauth import _get_cache_lock
-
-        logger = logging.getLogger(__name__)
 
         lock_key = f"voxbento:refresh:{grant.id}"
         import redis.exceptions
@@ -155,37 +175,7 @@ def clear_voxbento_credentials(event: Event) -> None:
                             str(e),
                         )
 
-                    try:
-                        # Attempt remote oauth revocation
-                        from eventyay.base.settings import GlobalSettingsObject
-
-                        client_id = GlobalSettingsObject().settings.get("voxbento_client_id", "")
-                        client_secret = GlobalSettingsObject().settings.get("voxbento_client_secret", "")
-                        if client_id and grant.access_token:
-                            revoke_url = f"{base_url.rstrip('/')}/oauth/revoke"
-                            resp = requests.post(
-                                revoke_url,
-                                data={
-                                    "token": grant.access_token,
-                                    "client_id": client_id,
-                                    "client_secret": client_secret,
-                                },
-                                timeout=(3.0, 5.0),
-                                allow_redirects=False,
-                            )
-                            if not (200 <= resp.status_code < 300):
-                                logger.warning(
-                                    "OAuth revoke returned unexpected status %s for event %s",
-                                    resp.status_code,
-                                    event.id,
-                                )
-                    except Exception as e:
-                        logger.error(
-                            "Failed to revoke VoxBento OAuth token for event %s: %s",
-                            event.id,
-                            str(e),
-                            extra={"notify": True},
-                        )
+                    revoke_voxbento_token(base_url, grant.access_token, event.id)
 
                 grant.access_token = ""
                 grant.refresh_token = ""

@@ -84,8 +84,9 @@ def test_wrong_event_code_rejection_preserves_existing_grant(organizer_client, e
         voxbento_event_slug=organizer_client.session[f"voxbento_oauth_state:{attempt}"]["voxbento_event_slug"],
     )
 
-    def exchange(url, *, data, timeout):
+    def exchange(url, *, data, timeout, allow_redirects):
         # Model VoxBento's rejection of a code issued for another event.
+        assert allow_redirects is False
         assert data["event"] == organizer_client.session[f"voxbento_oauth_state:{attempt}"]["voxbento_event_slug"]
         response = Mock()
         response.raise_for_status.side_effect = requests.HTTPError("Code was issued for another event")
@@ -258,4 +259,149 @@ def test_denial_consumes_validated_attempt(organizer_client, attempt):
     response = callback(organizer_client, attempt, error="access_denied")
     assert response.context["success"] is False
     assert "cancelled" in response.context["error_message"]
+    assert b"Connection cancelled" in response.content
+    assert b"Connection Failed" not in response.content
     assert f"voxbento_oauth_state:{attempt}" not in organizer_client.session
+
+
+def test_connect_requests_all_permissions_at_the_configured_origin(organizer_client, event):
+    settings = GlobalSettingsObject().settings
+    settings.set("voxbento_client_id", "test-client")
+    settings.set("voxbento_client_secret", "test-secret")
+    settings.set("voxbento_base_url", "https://voxbento.example.com/")
+    response = organizer_client.get(
+        reverse("plugins:interpretation:oauth_connect", kwargs={"organizer": event.organizer.slug, "event": event.slug})
+    )
+    url = urlparse(response["Location"])
+    assert (url.scheme, url.netloc) == ("https", "voxbento.example.com")
+    assert url.path == "/oauth/authorize"
+    query = parse_qs(url.query)
+    assert query["require_all_scopes"] == ["true"]
+    assert set(query["scope"][0].split()) == {
+        "events:read",
+        "events:write",
+        "rooms:write",
+        "booths:read",
+        "booths:write",
+        "sessions:manage",
+        "webhooks:manage",
+        "listeners:provision",
+    }
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"scope": "booths:read listeners:provision sessions:manage"}, "Event owner"),
+        ({"scope": ""}, "Event owner"),
+        ({"scope": None}, "Event owner"),
+        ({"event": "another-event"}, "different event"),
+        ({"refresh_token": ""}, "invalid"),
+        ({"access_token": None}, "invalid"),
+        ({"expires_in": 0}, "invalid"),
+    ],
+)
+def test_incomplete_exchange_preserves_working_setup(
+    organizer_client, event, attempt, change, message, django_capture_on_commit_callbacks
+):
+    grant = VoxbentoOAuthGrant.objects.create(
+        event=event,
+        access_token="working",
+        refresh_token="previous",
+        event_provisioned=True,
+        webhook_subscription_id="51",
+        webhook_secret_key="signing-key",
+    )
+    response = Mock()
+    response.json.return_value = {
+        "event": event.slug,
+        "access_token": "unused",
+        "refresh_token": "new",
+        **change,
+    }
+    with (
+        patch("interpretation.views_oauth.requests.post", return_value=response) as post,
+        patch("interpretation.views_oauth.sync_voxbento_connection.delay") as sync,
+        django_capture_on_commit_callbacks(execute=True),
+    ):
+        popup = callback(organizer_client, attempt, code="code")
+    assert not popup.context["success"]
+    assert message in str(popup.context["error_message"])
+    assert "unused" not in popup.content.decode()
+    grant.refresh_from_db()
+    assert (grant.access_token, grant.refresh_token, grant.webhook_subscription_id) == ("working", "previous", "51")
+    assert grant.event_provisioned and grant.webhook_secret_key == "signing-key"
+    sync.assert_not_called()
+    if change.get("access_token", "unused"):
+        assert post.call_args.args[0].endswith("/oauth/revoke")
+        assert post.call_args.kwargs["data"]["token"] == "unused"
+
+
+@pytest.mark.parametrize("release_fails", [False, True])
+def test_reconnect_retires_only_the_replaced_grant_after_save(
+    organizer_client, event, attempt, django_capture_on_commit_callbacks, release_fails
+):
+    @contextmanager
+    def lock():
+        yield
+        if release_fails:
+            raise redis.exceptions.LockNotOwnedError("Lease expired after save")
+
+    grant = VoxbentoOAuthGrant.objects.create(
+        event=event,
+        access_token="working",
+        refresh_token="previous",
+        event_provisioned=True,
+        webhook_subscription_id="51",
+        webhook_secret_key="signing-key",
+        room_sync_failed=True,
+        event_provisioning_failed=True,
+        webhook_scope_denied=True,
+        webhook_subscription_failed=True,
+    )
+    response = Mock()
+    response.json.return_value = {"event": event.slug, "access_token": "replacement", "refresh_token": "renew"}
+    with (
+        patch("interpretation.views_oauth._get_cache_lock", return_value=lock()),
+        patch("interpretation.views_oauth.requests.post", side_effect=[response, requests.Timeout()]) as post,
+        patch("interpretation.views_oauth.sync_voxbento_connection.delay") as sync,
+    ):
+        with django_capture_on_commit_callbacks(execute=True):
+            popup = callback(organizer_client, attempt, code="code")
+            assert post.call_count == 1
+        assert post.call_args.args[0].endswith("/oauth/revoke")
+        assert post.call_args.kwargs["data"]["token"] == "working"
+    assert popup.context["success"]
+    grant.refresh_from_db()
+    assert grant.access_token == "replacement"
+    assert not grant.event_provisioned and not grant.event_provisioning_failed
+    assert not grant.webhook_scope_denied and not grant.webhook_subscription_failed and not grant.room_sync_failed
+    assert grant.webhook_secret_key == "signing-key"
+    sync.assert_called_once_with(event.pk)
+
+
+def test_broker_failure_reports_pending_setup_not_failed_authorization(organizer_client, event, attempt):
+    def refresh_and_fail(event_id):
+        VoxbentoOAuthGrant.objects.filter(event_id=event_id).update(access_token="rotated")
+        raise ConnectionError("private")
+
+    response = Mock()
+    response.json.return_value = {"access_token": "replacement", "refresh_token": "renew"}
+    with (
+        patch("interpretation.views_oauth.requests.post", return_value=response),
+        patch("interpretation.views_oauth.transaction.on_commit", side_effect=lambda callback: callback()),
+        patch("interpretation.views_oauth.sync_voxbento_connection.delay", side_effect=refresh_and_fail),
+    ):
+        popup = callback(organizer_client, attempt, code="code")
+    assert popup.context["success"]
+    assert b"private" not in popup.content
+    assert VoxbentoOAuthGrant.objects.get(event=event).event_provisioning_failed
+
+
+def test_provider_change_requires_fresh_authorization(organizer_client, attempt):
+    GlobalSettingsObject().settings.set("voxbento_base_url", "https://other.example.com")
+    with patch("interpretation.views_oauth.requests.post") as post:
+        popup = callback(organizer_client, attempt, code="code")
+    assert not popup.context["success"]
+    assert "configuration changed" in str(popup.context["error_message"])
+    post.assert_not_called()

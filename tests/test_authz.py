@@ -1,5 +1,7 @@
 """Authorization tests for interpretation commons views."""
 
+from __future__ import annotations
+
 import pytest
 from django.contrib.auth import get_user_model
 from django.urls import reverse
@@ -410,6 +412,22 @@ def test_dashboard_no_inline_scripts_or_handlers(organizer_client, dashboard_url
 
     # Check for forbidden inline event handlers on any element
     assert not re.search(r'\bon[a-z]+\s*=\s*"[^"]*window\.open', content)
+
+
+@pytest.mark.parametrize("needs_reauth", [False, True])
+def test_dashboard_shows_switch_account_when_connected(organizer_client, event, dashboard_url, needs_reauth):
+    from eventyay.base.settings import GlobalSettingsObject
+
+    from interpretation.models import VoxbentoOAuthGrant
+
+    gs = GlobalSettingsObject()
+    gs.settings.set("voxbento_client_id", "test_client_id")
+    gs.settings.set("voxbento_base_url", "https://voxbento.example.com")
+    VoxbentoOAuthGrant.objects.create(event=event, access_token="a", needs_reauth=needs_reauth)
+
+    content = organizer_client.get(dashboard_url).content.decode("utf-8")
+    # An expired login asks the organizer to reconnect, so the button must be there to do it.
+    assert 'id="btn-reconnect-voxbento"' in content
 
 
 def test_oauth_overlapping_attempts_do_not_overwrite_state(organizer_client, event):
