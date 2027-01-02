@@ -494,11 +494,8 @@ def get_voxbento_room_langs(event: Event, room_id: int) -> set[str]:
 
 
 def _has_required_event_types(api_url: str, headers: dict, subscription: dict) -> bool:
-    """Return False only when VoxBento reports known event types missing from *subscription*."""
-    try:
-        required = set(_known_event_types(api_url, headers))
-    except requests.RequestException:
-        return True
+    """Return True when *subscription* covers all known event types reported by VoxBento."""
+    required = set(_known_event_types(api_url, headers))
     return required <= set(subscription.get("event_types") or [])
 
 
@@ -546,6 +543,9 @@ def verify_webhook_subscription(event) -> bool:
         sub_id = str(grant.webhook_subscription_id)
         match = _fetch_match(sub_id)
         if match is not None and match.get("is_active") and _has_required_event_types(api_url, headers, match):
+            if grant.webhook_subscription_failed:
+                grant.webhook_subscription_failed = False
+                grant.save(update_fields=["webhook_subscription_failed"])
             return True
 
         subscribe_to_voxbento_webhooks(event, force=True)

@@ -136,3 +136,48 @@ def test_verify_webhook_subscription_marks_failed_when_base_url_missing(monkeypa
     assert voxbento_api.verify_webhook_subscription(event) is False
     assert event.voxbento_oauth_grant.webhook_subscription_failed is True
     event.voxbento_oauth_grant.save.assert_called_once_with(update_fields=["webhook_subscription_failed"])
+
+
+def test_verify_webhook_subscription_healthy_clears_failure_flag(monkeypatch):
+    event = _make_event("sub-1")
+    event.voxbento_oauth_grant.webhook_subscription_failed = True
+    monkeypatch.setattr(voxbento_api, "get_voxbento_base_url", lambda _e: "https://vox.example")
+    monkeypatch.setattr(voxbento_api, "get_valid_access_token", lambda _id: "tok")
+
+    get_mock = MagicMock(
+        side_effect=[
+            _make_response([{"id": "sub-1", "is_active": True, "event_types": REQUIRED_EVENTS}]),
+            _make_response(REQUIRED_EVENTS),
+        ]
+    )
+    monkeypatch.setattr(voxbento_api.requests, "get", get_mock)
+
+    resub = MagicMock()
+    monkeypatch.setattr(voxbento_api, "subscribe_to_voxbento_webhooks", resub)
+
+    assert voxbento_api.verify_webhook_subscription(event) is True
+    resub.assert_not_called()
+    assert event.voxbento_oauth_grant.webhook_subscription_failed is False
+    event.voxbento_oauth_grant.save.assert_called_once_with(update_fields=["webhook_subscription_failed"])
+
+
+def test_verify_webhook_subscription_marks_failed_when_events_lookup_errors(monkeypatch):
+    event = _make_event("sub-1")
+    monkeypatch.setattr(voxbento_api, "get_voxbento_base_url", lambda _e: "https://vox.example")
+    monkeypatch.setattr(voxbento_api, "get_valid_access_token", lambda _id: "tok")
+
+    get_mock = MagicMock(
+        side_effect=[
+            _make_response([{"id": "sub-1", "is_active": True, "event_types": REQUIRED_EVENTS}]),
+            requests.RequestException("events endpoint unavailable"),
+        ]
+    )
+    monkeypatch.setattr(voxbento_api.requests, "get", get_mock)
+
+    resub = MagicMock()
+    monkeypatch.setattr(voxbento_api, "subscribe_to_voxbento_webhooks", resub)
+
+    assert voxbento_api.verify_webhook_subscription(event) is False
+    resub.assert_not_called()
+    assert event.voxbento_oauth_grant.webhook_subscription_failed is True
+    event.voxbento_oauth_grant.save.assert_called_once_with(update_fields=["webhook_subscription_failed"])
