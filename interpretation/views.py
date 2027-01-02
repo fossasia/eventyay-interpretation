@@ -2,11 +2,13 @@ import logging
 
 from csp.decorators import csp_update
 from django.contrib import messages
+from django.db import transaction
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils.decorators import method_decorator
 from django.utils.translation import gettext_lazy as _
 from django.views import View
+from rest_framework.exceptions import ValidationError as DRFValidationError
 
 from .backends import get_backend, list_available_interpreters
 from .backends.voxbento_oauth import VoxbentoTemporarilyUnavailable
@@ -39,6 +41,29 @@ from .settings import is_interpretation_enabled, use_plugin_language_streams
 PLUGIN_MODULE = "interpretation"
 
 logger = logging.getLogger(__name__)
+
+
+def _extract_detail_message(detail) -> str:
+    """Recursively extract the first non-empty leaf message from a DRF error detail."""
+    if isinstance(detail, dict):
+        for value in detail.values():
+            message = _extract_detail_message(value)
+            if message:
+                return message
+        return ""
+    if isinstance(detail, (list, tuple)):
+        for item in detail:
+            message = _extract_detail_message(item)
+            if message:
+                return message
+        return ""
+    return str(detail) if detail is not None else ""
+
+
+def _validation_error_message(exc: DRFValidationError) -> str:
+    """Extract a readable message from a DRF ValidationError detail payload."""
+    detail = getattr(exc, "detail", exc)
+    return _extract_detail_message(detail) or str(detail)
 
 
 def _notify_stop_result(request, room, result) -> None:
@@ -498,6 +523,8 @@ class InterpretationRoomSettings(
 
         except ValueError as exc:
             return None, str(exc)
+        except DRFValidationError as exc:
+            return None, _validation_error_message(exc)
         except Exception as exc:
             from .backends.voxbento_oauth import VoxbentoReauthorizationRequired
 
@@ -517,14 +544,15 @@ class InterpretationRoomSettings(
 
                 invalid_keys = {}
                 if is_api_error:
+                    error_lower = error.lower()
                     # Quick parse the error to find the provider so we can highlight the right box
                     if "(Translation)" in error:
                         for p in ["openai", "openrouter", "gemini", "anthropic", "groq"]:
-                            if p in error:
+                            if p in error_lower:
                                 invalid_keys["translation_openai" if p == "openai" else p] = True
                     else:
                         for p in ["openai", "deepgram", "nvidia", "elevenlabs"]:
-                            if p in error:
+                            if p in error_lower:
                                 invalid_keys[p] = True
 
                 form = RoomConfigureForm(request.POST, prefix=prefix, event=event, invalid_api_keys=invalid_keys)
@@ -560,6 +588,33 @@ class InterpretationRoomSettings(
             except VoxbentoTemporarilyUnavailable:
                 messages.error(request, _("VoxBento is temporarily unavailable. Please try saving again later."))
                 return redirect(redirect_url)
+            except Exception as exc:
+                from .room_sync import ActiveSessionConflict
+
+                if isinstance(exc, ActiveSessionConflict) or isinstance(exc.__cause__, ActiveSessionConflict):
+                    messages.error(
+                        request,
+                        _(
+                            "Saved interpretation settings locally for %(room)s, "
+                            "but VoxBento booth sync failed: %(error)s"
+                        )
+                        % {"room": room.name, "error": exc},
+                    )
+                else:
+                    logger.exception(
+                        "Unexpected VoxBento booth sync failure for event=%s room=%s",
+                        event.pk,
+                        room.pk,
+                    )
+                    messages.error(
+                        request,
+                        _(
+                            "Saved interpretation settings locally for %(room)s, "
+                            "but syncing booths to VoxBento failed. Please try again later."
+                        )
+                        % {"room": room.name},
+                    )
+                return redirect(redirect_url)
 
         messages.success(
             request,
@@ -569,9 +624,13 @@ class InterpretationRoomSettings(
 
     def _handle_room_clear(self, request, room, event, redirect_url):
         try:
-            clear_room_interpretation_setup(room, event)
+            with transaction.atomic():
+                clear_room_interpretation_setup(room, event)
         except ValueError as exc:
             messages.error(request, str(exc))
+            return redirect(redirect_url)
+        except DRFValidationError as exc:
+            messages.error(request, _validation_error_message(exc))
             return redirect(redirect_url)
         messages.success(
             request,
